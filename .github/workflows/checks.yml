@@ -14,3 +14,6 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked -- --show-output
       - run: cargo run --locked --example pattern -- target/patterns
+      - run: cargo run --locked --example nedo_fixture -- target/nedo_fixture.bin
+      - run: python3 -m py_compile tools/train_nedo.py
+      - run: python3 tools/train_nedo.py --verify-parity target/nedo_fixture.bin

@@ -35,8 +35,20 @@ use bevy_math::{DVec3, Vec3};
 pub const NEDO_WIDTH: usize = 96;
 /// Number of input channels per vertex (`[g, last_g, last_dx]`, each 3D).
 pub const NEDO_IN_FEATURES: usize = 9;
+/// Number of output channels per vertex (3D displacement direction / scale).
+pub const NEDO_OUT_FEATURES: usize = 3;
+/// Number of `MeanGraphBlock` layers in `LearnedOptimizer(width=96, depth=1)`.
+pub const NEDO_DEPTH: usize = 1;
 /// Exact parameter count of `LearnedOptimizer(width=96, depth=1)`.
 pub const NEDO_PARAM_COUNT: usize = 113_574;
+/// Binary weight file magic header (`NEDO0001`, 8 bytes).
+pub const NEDO_WEIGHTS_MAGIC: [u8; 8] = *b"NEDO0001";
+/// Binary weight file format version.
+pub const NEDO_WEIGHTS_VERSION: u32 = 1;
+/// Fixed header size of the `NEDO0001` binary weight codec (bytes).
+pub const NEDO_HEADER_BYTES: usize = 32;
+/// Exact serialized byte length of a `NEDO0001` weight file (`32 + 113_574 * 4`).
+pub const NEDO_WEIGHTS_BYTES: usize = NEDO_HEADER_BYTES + NEDO_PARAM_COUNT * 4;
 /// Floor applied to per-component log step scale (`nedo/nn/network.py`).
 pub const MIN_LOG_SCALE: f32 = -20.0;
 /// Default initial per-axis step scale (`nedo/nn/network.py`).
@@ -1368,6 +1380,83 @@ impl NedoNet {
         &self.weights
     }
 
+    /// Serializes weights to the certified little-endian `NEDO0001` binary format:
+    /// - `[0..8]`   magic `b"NEDO0001"`
+    /// - `[8..12]`  version (`u32` = `1`)
+    /// - `[12..16]` `param_count` (`u32` = `113_574`)
+    /// - `[16..20]` `input_dim` (`u32` = `9`)
+    /// - `[20..24]` `hidden_dim` (`u32` = `96`)
+    /// - `[24..28]` `output_dim` (`u32` = `3`)
+    /// - `[28..32]` `depth` (`u32` = `1`)
+    /// - `[32..]`   `param_count` little-endian IEEE-754 `f32` values in PyTorch row-major order.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(NEDO_WEIGHTS_BYTES);
+        out.extend_from_slice(&NEDO_WEIGHTS_MAGIC);
+        out.extend_from_slice(&NEDO_WEIGHTS_VERSION.to_le_bytes());
+        out.extend_from_slice(&(NEDO_PARAM_COUNT as u32).to_le_bytes());
+        out.extend_from_slice(&(NEDO_IN_FEATURES as u32).to_le_bytes());
+        out.extend_from_slice(&(NEDO_WIDTH as u32).to_le_bytes());
+        out.extend_from_slice(&(NEDO_OUT_FEATURES as u32).to_le_bytes());
+        out.extend_from_slice(&(NEDO_DEPTH as u32).to_le_bytes());
+        for &w in &self.weights {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        debug_assert_eq!(out.len(), NEDO_WEIGHTS_BYTES);
+        out
+    }
+
+    /// Validates and decodes a `NEDO0001` weight buffer, rejecting wrong magic/version/dims,
+    /// truncated or trailing bytes, and any `NaN`/`Inf` parameter.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.len() < NEDO_HEADER_BYTES {
+            return Err("NEDO0001 buffer truncated before end of 32-byte header");
+        }
+        if bytes[0..8] != NEDO_WEIGHTS_MAGIC {
+            return Err("invalid NEDO0001 magic header");
+        }
+        let read_u32 = |off: usize| -> u32 {
+            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+        };
+        if read_u32(8) != NEDO_WEIGHTS_VERSION {
+            return Err("unsupported NEDO0001 format version");
+        }
+        if read_u32(12) != NEDO_PARAM_COUNT as u32 {
+            return Err("NEDO0001 param_count does not match 113,574");
+        }
+        if read_u32(16) != NEDO_IN_FEATURES as u32 {
+            return Err("NEDO0001 input_dim does not match 9");
+        }
+        if read_u32(20) != NEDO_WIDTH as u32 {
+            return Err("NEDO0001 hidden_dim does not match 96");
+        }
+        if read_u32(24) != NEDO_OUT_FEATURES as u32 {
+            return Err("NEDO0001 output_dim does not match 3");
+        }
+        if read_u32(28) != NEDO_DEPTH as u32 {
+            return Err("NEDO0001 depth does not match 1");
+        }
+        if bytes.len() != NEDO_WEIGHTS_BYTES {
+            return Err("NEDO0001 payload length mismatch");
+        }
+        let mut weights = Vec::with_capacity(NEDO_PARAM_COUNT);
+        for &chunk in bytes[NEDO_HEADER_BYTES..].as_chunks::<4>().0 {
+            weights.push(f32::from_le_bytes(chunk));
+        }
+        Self::from_flat_weights(weights)
+    }
+
+    /// Writes weights to `path` in `NEDO0001` binary format.
+    pub fn save_file(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        std::fs::write(path, self.to_bytes())
+    }
+
+    /// Reads and validates a `NEDO0001` weight file from `path`.
+    pub fn load_file(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("failed to read weights: {e}"))?;
+        Self::from_bytes(&bytes).map_err(str::to_owned)
+    }
+
     /// Runs one deterministic forward pass on `gradient`, `history`, `pinned`, and `graph`.
     #[must_use]
     pub fn forward(
@@ -2171,5 +2260,53 @@ mod tests {
             min_y > 0.70 && max_y < 1.80 && max_xz < 0.90,
             "t-shirt exploded or fell off: y=[{min_y:.3},{max_y:.3}] max_xz={max_xz:.3}"
         );
+    }
+
+    #[test]
+    fn nedo_weights_codec_round_trip_and_rejects_malformed() {
+        let net = NedoNet::new_deterministic(1070);
+        let bytes = net.to_bytes();
+        assert_eq!(bytes.len(), NEDO_WEIGHTS_BYTES);
+        assert_eq!(&bytes[0..8], b"NEDO0001");
+
+        // Bit-exact round-trip.
+        let decoded = NedoNet::from_bytes(&bytes).expect("valid NEDO0001 buffer");
+        assert_eq!(decoded.param_count(), NEDO_PARAM_COUNT);
+        for (a, b) in net.as_flat_weights().iter().zip(decoded.as_flat_weights()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // Truncated header / payload / trailing byte.
+        assert!(NedoNet::from_bytes(&bytes[..16]).is_err());
+        assert!(NedoNet::from_bytes(&bytes[..NEDO_WEIGHTS_BYTES - 4]).is_err());
+        let mut with_extra = bytes.clone();
+        with_extra.push(0);
+        assert!(NedoNet::from_bytes(&with_extra).is_err());
+
+        // Bad magic.
+        let mut bad_magic = bytes.clone();
+        bad_magic[0..8].copy_from_slice(b"NEDO9999");
+        assert!(NedoNet::from_bytes(&bad_magic).is_err());
+
+        // Wrong header metadata fields.
+        for (off, bad_val) in [
+            (8usize, 2u32),
+            (12, (NEDO_PARAM_COUNT + 1) as u32),
+            (16, 10),
+            (20, 64),
+            (24, 4),
+            (28, 2),
+        ] {
+            let mut bad = bytes.clone();
+            bad[off..off + 4].copy_from_slice(&bad_val.to_le_bytes());
+            assert!(NedoNet::from_bytes(&bad).is_err(), "expected error for header offset {off}");
+        }
+
+        // Reject NaN, +Inf, -Inf.
+        for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bad = bytes.clone();
+            bad[NEDO_HEADER_BYTES..NEDO_HEADER_BYTES + 4].copy_from_slice(&non_finite.to_le_bytes());
+            assert!(NedoNet::from_bytes(&bad).is_err(), "expected error for {non_finite}");
+        }
     }
 }
