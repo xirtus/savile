@@ -1,0 +1,16 @@
+[package]
+name = "savile"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MPL-2.0"
+description = "Clothes cut from real sewing patterns to a person's measures, sewn, and worn by a moving body, with folds that never pass through each other"
+repository = "https://github.com/xirtus/savile"
+publish = false
+
+[dependencies]
+bevy_math = { version = "0.20.1", default-features = false, features = ["std", "alloc"] }
+
+[profile.dev]
+opt-level = 2
+debug = "line-tables-only"
