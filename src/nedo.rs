@@ -1655,9 +1655,7 @@ impl NedoNet {
             (OFFSETS.enc0_w, OFFSETS.enc0_b, w, NEDO_IN_FEATURES),
             &mut scratch.tmp_w,
         );
-        for v in &mut scratch.tmp_w {
-            *v = silu_f32(*v);
-        }
+        apply_silu_f32(&mut scratch.tmp_w);
         self.linear_rows(&scratch.tmp_w, n, (OFFSETS.enc1_w, OFFSETS.enc1_b, w, w), &mut scratch.h);
 
         // MeanGraphBlock: x += projection(neighbor_mean(norm1(x)))
@@ -1695,9 +1693,7 @@ impl NedoNet {
             (OFFSETS.b_mlp0_w, OFFSETS.b_mlp0_b, mlp, w),
             &mut scratch.tmp_mlp,
         );
-        for v in &mut scratch.tmp_mlp {
-            *v = gelu_exact_f32(*v);
-        }
+        apply_gelu_f32(&mut scratch.tmp_mlp);
         self.linear_rows(
             &scratch.tmp_mlp,
             n,
@@ -1725,9 +1721,7 @@ impl NedoNet {
             (OFFSETS.dir0_w, OFFSETS.dir0_b, w, w),
             &mut scratch.tmp_w2,
         );
-        for v in &mut scratch.tmp_w2 {
-            *v = silu_f32(*v);
-        }
+        apply_silu_f32(&mut scratch.tmp_w2);
         self.linear_rows(
             &scratch.tmp_w2,
             n,
@@ -1765,9 +1759,7 @@ impl NedoNet {
             (OFFSETS.scl0_w, OFFSETS.scl0_b, w, w),
             &mut scratch.scl_h,
         );
-        for v in &mut scratch.scl_h {
-            *v = silu_f32(*v);
-        }
+        apply_silu_f32(&mut scratch.scl_h);
         self.linear_rows(
             &scratch.scl_h,
             n_comp,
@@ -2364,6 +2356,147 @@ fn erf_approx_f32(x: f32) -> f32 {
 #[inline]
 fn gelu_exact_f32(x: f32) -> f32 {
     0.5 * x * (1.0 + erf_approx_f32(x * std::f32::consts::FRAC_1_SQRT_2))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fast_exp_avx2_fma(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::{
+        _mm256_add_epi32, _mm256_castsi256_ps, _mm256_cvttps_epi32, _mm256_floor_ps,
+        _mm256_fmadd_ps, _mm256_fnmadd_ps, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps,
+        _mm256_set1_epi32, _mm256_set1_ps, _mm256_slli_epi32,
+    };
+    let xc = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(-87.0)), _mm256_set1_ps(87.0));
+    let k = _mm256_min_ps(
+        _mm256_max_ps(
+            _mm256_floor_ps(_mm256_fmadd_ps(
+                xc,
+                _mm256_set1_ps(std::f32::consts::LOG2_E),
+                _mm256_set1_ps(0.5),
+            )),
+            _mm256_set1_ps(-126.0),
+        ),
+        _mm256_set1_ps(126.0),
+    );
+    let r = _mm256_fnmadd_ps(
+        k,
+        _mm256_set1_ps(1.428_606_8e-6),
+        _mm256_fnmadd_ps(k, _mm256_set1_ps(0.693_145_75), xc),
+    );
+    let mut p = _mm256_fmadd_ps(_mm256_set1_ps(1.0 / 720.0), r, _mm256_set1_ps(1.0 / 120.0));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0 / 24.0));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0 / 6.0));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0));
+    let pow2k = _mm256_castsi256_ps(_mm256_slli_epi32(
+        _mm256_add_epi32(_mm256_cvttps_epi32(k), _mm256_set1_epi32(127)),
+        23,
+    ));
+    _mm256_mul_ps(p, pow2k)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn apply_silu_avx2_fma(data: &mut [f32]) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_div_ps, _mm256_loadu_ps, _mm256_set1_ps, _mm256_storeu_ps,
+        _mm256_sub_ps,
+    };
+    let len = data.len();
+    let ptr = data.as_mut_ptr();
+    let one = _mm256_set1_ps(1.0);
+    let zero = _mm256_set1_ps(0.0);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len` guarantees valid 8-float load/store inside `data`.
+        unsafe {
+            let x = _mm256_loadu_ps(ptr.add(i));
+            let ex = fast_exp_avx2_fma(_mm256_sub_ps(zero, x));
+            let y = _mm256_div_ps(x, _mm256_add_ps(one, ex));
+            _mm256_storeu_ps(ptr.add(i), y);
+        }
+        i += 8;
+    }
+    for v in &mut data[i..] {
+        *v = silu_f32(*v);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn apply_gelu_avx2_fma(data: &mut [f32]) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_and_ps, _mm256_div_ps, _mm256_fmadd_ps, _mm256_loadu_ps,
+        _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_ps, _mm256_sub_ps, _mm256_xor_ps,
+    };
+    let len = data.len();
+    let ptr = data.as_mut_ptr();
+    let inv_sqrt2 = _mm256_set1_ps(std::f32::consts::FRAC_1_SQRT_2);
+    let half = _mm256_set1_ps(0.5);
+    let one = _mm256_set1_ps(1.0);
+    let zero = _mm256_set1_ps(0.0);
+    let abs_mask = _mm256_set1_ps(f32::from_bits(0x7FFF_FFFF));
+    let sign_mask = _mm256_set1_ps(f32::from_bits(0x8000_0000));
+    let p_a = _mm256_set1_ps(0.327_591_1);
+    let c5 = _mm256_set1_ps(1.061_405_4);
+    let c4 = _mm256_set1_ps(-1.453_152);
+    let c3 = _mm256_set1_ps(1.421_413_7);
+    let c2 = _mm256_set1_ps(-0.284_496_74);
+    let c1 = _mm256_set1_ps(0.254_829_6);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len` guarantees valid 8-float load/store inside `data`.
+        unsafe {
+            let x = _mm256_loadu_ps(ptr.add(i));
+            let xs = _mm256_mul_ps(x, inv_sqrt2);
+            let ax = _mm256_and_ps(xs, abs_mask);
+            let sgn = _mm256_and_ps(xs, sign_mask);
+            let t = _mm256_div_ps(one, _mm256_fmadd_ps(p_a, ax, one));
+            let mut poly = _mm256_fmadd_ps(c5, t, c4);
+            poly = _mm256_fmadd_ps(poly, t, c3);
+            poly = _mm256_fmadd_ps(poly, t, c2);
+            poly = _mm256_fmadd_ps(poly, t, c1);
+            poly = _mm256_mul_ps(poly, t);
+            let neg_ax2 = _mm256_sub_ps(zero, _mm256_mul_ps(ax, ax));
+            let e = _mm256_sub_ps(one, _mm256_mul_ps(poly, fast_exp_avx2_fma(neg_ax2)));
+            let erf = _mm256_xor_ps(e, sgn);
+            let y = _mm256_mul_ps(_mm256_mul_ps(half, x), _mm256_add_ps(one, erf));
+            _mm256_storeu_ps(ptr.add(i), y);
+        }
+        i += 8;
+    }
+    for v in &mut data[i..] {
+        *v = gelu_exact_f32(*v);
+    }
+}
+
+fn apply_silu_f32(data: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: guarded by runtime feature detection of both `avx2` and `fma`.
+        unsafe {
+            apply_silu_avx2_fma(data);
+        }
+        return;
+    }
+    for v in data {
+        *v = silu_f32(*v);
+    }
+}
+
+fn apply_gelu_f32(data: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: guarded by runtime feature detection of both `avx2` and `fma`.
+        unsafe {
+            apply_gelu_avx2_fma(data);
+        }
+        return;
+    }
+    for v in data {
+        *v = gelu_exact_f32(*v);
+    }
 }
 
 #[cfg(test)]
@@ -3248,9 +3381,9 @@ mod tests {
 
         let t_act = std::time::Instant::now();
         for _ in 0..iters {
-            for v in &mut scratch.tmp_w { *v = silu_f32(*v); }
-            for v in &mut scratch.tmp_mlp { *v = gelu_exact_f32(*v); }
-            for v in &mut scratch.tmp_w2 { *v = silu_f32(*v); }
+            apply_silu_f32(&mut scratch.tmp_w);
+            apply_gelu_f32(&mut scratch.tmp_mlp);
+            apply_silu_f32(&mut scratch.tmp_w2);
             sink += scratch.tmp_mlp[0];
         }
         let act_ms = t_act.elapsed().as_secs_f64() * 1000.0;
