@@ -266,6 +266,12 @@ impl<'a> Lay<'a> {
     /// the front on the left: place, along, over the cloth away from the neck, out of it.
     #[must_use]
     pub fn neckline(&self) -> Vec<[Vec3; 4]> {
+        self.neckline_by(0.0)
+    }
+
+    /// As [`Self::neckline`], where each pass of smoothing is taken `back` so far, for smoothing
+    /// draws a ring in: by a centimetre and more when the cloth is coarse.
+    fn neckline_by(&self, back: f32) -> Vec<[Vec3; 4]> {
         let mut next: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut sides: HashMap<[u32; 2], (u32, u32, u32)> = HashMap::new();
         let mut place: HashMap<u32, Vec2> = HashMap::new();
@@ -325,16 +331,16 @@ impl<'a> Lay<'a> {
         let ring = l[0] == l[l.len() - 1];
         let mut p: Vec<Vec3> = l.iter().map(|i| self.at[*i as usize]).collect();
         let mut n: Vec<Vec3> = l.iter().map(|i| self.out[*i as usize]).collect();
-        for _ in 0..6 {
+        for by in (0..6).flat_map(|_| [1.0, -back]).filter(|by| *by != 0.0) {
             let (q, m) = (p.clone(), n.clone());
             let k = p.len();
             for i in 1..k - 1 {
-                p[i] = q[i] * 0.5 + (q[i - 1] + q[i + 1]) * 0.25;
-                n[i] = m[i] * 0.5 + (m[i - 1] + m[i + 1]) * 0.25;
+                p[i] = q[i] + ((q[i - 1] + q[i + 1]) * 0.5 - q[i]) * (0.5 * by);
+                n[i] = m[i] + ((m[i - 1] + m[i + 1]) * 0.5 - m[i]) * (0.5 * by);
             }
             if ring {
-                p[0] = q[0] * 0.5 + (q[1] + q[k - 2]) * 0.25;
-                n[0] = m[0] * 0.5 + (m[1] + m[k - 2]) * 0.25;
+                p[0] = q[0] + ((q[1] + q[k - 2]) * 0.5 - q[0]) * (0.5 * by);
+                n[0] = m[0] + ((m[1] + m[k - 2]) * 0.5 - m[0]) * (0.5 * by);
                 (p[k - 1], n[k - 1]) = (p[0], n[0]);
             }
         }
@@ -366,7 +372,10 @@ impl<'a> Lay<'a> {
     /// neck and `t` 0..1 across the piece says: how far up off the neckline, how far out over
     /// the cloth, how far off the cloth, and how far on along the neck.
     fn round(&self, rows: usize, stuff: Stuff, wide: f32, rise: f32, shape: impl Fn(f32, f32) -> [f32; 4]) -> Option<Piece> {
-        let ring = self.neckline();
+        self.round_on(self.neckline(), rows, stuff, wide, rise, shape)
+    }
+
+    fn round_on(&self, ring: Vec<[Vec3; 4]>, rows: usize, stuff: Stuff, wide: f32, rise: f32, shape: impl Fn(f32, f32) -> [f32; 4]) -> Option<Piece> {
         if ring.len() < 8 {
             return None;
         }
@@ -414,11 +423,11 @@ impl<'a> Lay<'a> {
     /// Ribbed band standing up from the neckline, doubled over.
     #[must_use]
     pub fn neckband(&self, high: f32, thick: f32) -> Option<Piece> {
-        self.round(10, Stuff::Rib, high * 2.0, 0.22, |_, t| {
+        self.round_on(self.neckline_by(1.02), 10, Stuff::Rib, high * 2.0, 0.22, |_, t| {
             // up outside, over, and down again inside
             let a = (t * 2.0 - 1.0).abs();
             let side = if t < 0.5 { 1.0 } else { -0.4 };
-            [high * (1.0 - a.powi(6)).max(0.0).powf(0.5) * 0.98 - 0.002 * a, 0.0, thick * side * a.powf(0.35), 0.0]
+            [high * (1.0 - a.powi(6)).max(0.0).powf(0.5) * 0.98 - 0.004 * a, 0.0, thick * side * a.powf(0.35), 0.0]
         })
     }
 

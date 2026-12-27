@@ -38,12 +38,12 @@ pub struct Block {
 impl Block {
     /// Thin cotton with some stretch, on the skin.
     pub const STRETCH: Self = Self { chest: -0.04, waist: -0.07, hips: -0.05, arm: 0.0, cap: 0.0, deep: 0.008, wrist: 0.0, cuff: 0.0, tail: 0.0, darts: [0.0; 2] };
-    /// A T-shirt that fits.
-    pub const TEE: Self = Self { chest: 0.04, waist: 0.03, hips: 0.03, arm: 0.03, cap: 0.002, deep: 0.014, wrist: 0.02, cuff: 0.0, tail: 0.0, darts: [0.0; 2] };
+    /// A T-shirt that fits: a knit, so it is cut smaller than the waist and stretches there.
+    pub const TEE: Self = Self { chest: 0.0, waist: -0.06, hips: -0.03, arm: 0.0, cap: 0.002, deep: 0.014, wrist: 0.0, cuff: 0.0, tail: 0.0, darts: [0.0; 2] };
     /// A man's fitted dress shirt: two darts in the back, cuffs, longer in front and behind than at the sides.
-    pub const SHIRT: Self = Self { chest: 0.05, waist: 0.03, hips: 0.03, arm: 0.05, cap: 0.004, deep: 0.016, wrist: 0.08, cuff: 0.060, tail: 0.070, darts: [0.0, 0.020] };
+    pub const SHIRT: Self = Self { chest: 0.035, waist: 0.005, hips: 0.01, arm: 0.03, cap: 0.004, deep: 0.014, wrist: 0.05, cuff: 0.060, tail: 0.070, darts: [0.0, 0.032] };
     /// A woman's shirt, close round the waist: darts in front as well.
-    pub const BLOUSE: Self = Self { chest: 0.04, waist: 0.04, hips: 0.03, arm: 0.05, cap: 0.004, deep: 0.015, wrist: 0.08, cuff: 0.055, tail: 0.045, darts: [0.018, 0.022] };
+    pub const BLOUSE: Self = Self { chest: 0.03, waist: 0.005, hips: 0.01, arm: 0.03, cap: 0.004, deep: 0.015, wrist: 0.08, cuff: 0.055, tail: 0.045, darts: [0.018, 0.022] };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
