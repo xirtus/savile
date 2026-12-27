@@ -35,7 +35,7 @@ impl Trousers {
     /// Denim with little stretch, close at the seat and straight from the knee.
     pub const STRAIGHT: Self = Self { waist: 0.0, seat: 0.0, thigh: 0.03, knee: 0.08, calf: 0.08, rise: 0.0, flare: 0.0 };
     /// A man's, with more room at the thigh.
-    pub const SLIM: Self = Self { waist: 0.02, seat: 0.02, thigh: 0.06, knee: 0.10, calf: 0.10, ..Self::STRAIGHT };
+    pub const SLIM: Self = Self { waist: 0.0, seat: 0.01, thigh: 0.06, knee: 0.10, calf: 0.10, ..Self::STRAIGHT };
     /// Working trousers of raw denim: straight, with room everywhere.
     pub const LOOSE: Self = Self { waist: 0.02, seat: 0.07, thigh: 0.16, knee: 0.27, calf: 0.27, rise: 0.02, flare: 0.0 };
     /// Like [`Self::SKINNY`] down to the knee, and a little wider from there.
