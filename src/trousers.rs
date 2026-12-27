@@ -70,9 +70,10 @@ impl Trousers {
         let upper = fork - 0.10;
         let leg = |y: f32| {
             if y > calf && y < upper {
-                // a seam does not go in and out with every muscle: half way to a straight line
+                // a seam does not go in and out with every muscle: half way to a straight line,
+                // and closer to the leg where the cut is to stay close all the way
                 let straight = own(upper) + (own(calf) - own(upper)) * (upper - y) / (upper - calf);
-                let close = (own(y) + straight.max(own(y))) * 0.5;
+                let close = own(y) + (straight - own(y)).max(0.0) * if self.flare < 0.0 { 0.15 } else { 0.5 };
                 if y > knee.y || self.flare < 0.0 { return close }
             }
             if y > knee.y || self.flare < 0.0 { return own(y) }
