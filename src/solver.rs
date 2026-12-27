@@ -144,6 +144,11 @@ const SEE: f32 = 0.33;
 /// How far cloth in the skin is pushed out at once, metres. Less, and tight trousers are pulled
 /// through the knees and the seat in a squat; without a limit, cloth that starts deep would jump.
 const STEPS_OUT: f32 = 0.015;
+/// The same for cloth between two parts of the body, as in an armpit: gently, or one throws it at
+/// the other.
+const SQUEEZED_OUT: f32 = 0.010;
+/// Skin that faces cloth from the other side squeezes it when it is this near, metres.
+const SQUEEZES: f32 = 0.015;
 
 /// Most threads that cloth is worked out on; 0: one for each core.
 static THREADS: AtomicUsize = AtomicUsize::new(0);
@@ -388,6 +393,7 @@ impl Cloth {
         let whole = Whole::new(body, steps);
         self.side.resize(n, Vec3::ZERO);
         let mut skin: Vec<Option<u32>> = vec![None; n];
+        let mut push = vec![STEPS_OUT; n];
         for k in 0..steps {
             let (s0, s1) = (k as f32 / steps as f32, (k + 1) as f32 / steps as f32);
             let was = self.at.clone();
@@ -420,11 +426,17 @@ impl Cloth {
                             // only what touches the skin has a side
                             if (p - q[0]).dot(face) < 0.012 { face } else { Vec3::ZERO }
                         });
-                        out.push((t, lies));
+                        let faces = |t: u32| {
+                            let q = body.tris[t as usize].map(|i| place(i, s1));
+                            if (q[1] - q[0]).cross(q[2] - q[0]).normalize_or_zero().dot(lies) > -0.3 { f32::INFINITY } else { on_triangle(p, q[0], q[1], q[2]).1.length() }
+                        };
+                        let squeezed = lies != Vec3::ZERO && tree.nearest(p, SQUEEZES, faces).is_some_and(|t| faces(t) < SQUEEZES);
+                        out.push((t, lies, if squeezed { SQUEEZED_OUT } else { STEPS_OUT }));
                     }
                 })
                 .concat();
                 skin = found.iter().map(|f| f.0).collect();
+                push = found.iter().map(|f| f.2).collect();
                 self.side = found.into_iter().map(|f| f.1).collect();
             }
             for (i, t) in skin.iter().enumerate() {
@@ -440,7 +452,7 @@ impl Cloth {
                 let deep = self.thick[i] + 0.0015 - if off.dot(face) > 0.0 { off.length() } else { off.dot(face) };
                 if deep > 0.0 {
                     let out = if off.dot(face) > 1e-4 { off.normalize() } else { face };
-                    self.at[i] += out * deep.min(STEPS_OUT);
+                    self.at[i] += out * deep.min(push[i]);
                     let slid = (self.at[i] - was[i]) - (here - blend(ids.map(|i| place(i, s0)), w));
                     let slid = slid - out * slid.dot(out);
                     self.at[i] -= slid * (self.rub[i][0] * deep / slid.length().max(1e-12)).min(1.0);
