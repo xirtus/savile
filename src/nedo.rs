@@ -1655,9 +1655,7 @@ impl NedoNet {
             (OFFSETS.enc0_w, OFFSETS.enc0_b, w, NEDO_IN_FEATURES),
             &mut scratch.tmp_w,
         );
-        for v in &mut scratch.tmp_w {
-            *v = silu_f32(*v);
-        }
+        apply_silu_f32(&mut scratch.tmp_w);
         self.linear_rows(&scratch.tmp_w, n, (OFFSETS.enc1_w, OFFSETS.enc1_b, w, w), &mut scratch.h);
 
         // MeanGraphBlock: x += projection(neighbor_mean(norm1(x)))
@@ -1695,9 +1693,7 @@ impl NedoNet {
             (OFFSETS.b_mlp0_w, OFFSETS.b_mlp0_b, mlp, w),
             &mut scratch.tmp_mlp,
         );
-        for v in &mut scratch.tmp_mlp {
-            *v = gelu_exact_f32(*v);
-        }
+        apply_gelu_f32(&mut scratch.tmp_mlp);
         self.linear_rows(
             &scratch.tmp_mlp,
             n,
@@ -1725,9 +1721,7 @@ impl NedoNet {
             (OFFSETS.dir0_w, OFFSETS.dir0_b, w, w),
             &mut scratch.tmp_w2,
         );
-        for v in &mut scratch.tmp_w2 {
-            *v = silu_f32(*v);
-        }
+        apply_silu_f32(&mut scratch.tmp_w2);
         self.linear_rows(
             &scratch.tmp_w2,
             n,
@@ -1765,9 +1759,7 @@ impl NedoNet {
             (OFFSETS.scl0_w, OFFSETS.scl0_b, w, w),
             &mut scratch.scl_h,
         );
-        for v in &mut scratch.scl_h {
-            *v = silu_f32(*v);
-        }
+        apply_silu_f32(&mut scratch.scl_h);
         self.linear_rows(
             &scratch.scl_h,
             n_comp,
@@ -1801,8 +1793,8 @@ impl NedoNet {
         history.last_update.copy_from_slice(out_moves);
     }
 
-    /// Cache-resident, safe, zero-`unsafe` `MR=4 x NR=16` `i-k-j` GEMM over pre-transposed
-    /// `f32` weights (`[in_d, out_d]`). Auto-vectorizes cleanly to SSE/AVX2/NEON FMAs.
+    /// Dispatches to runtime-detected AVX2+FMA (`x86_64`), NEON (`aarch64`), or safe
+    /// cache-tiled `f32` `i-k-j` fallback (`MR=4 x NR=16`).
     fn linear_rows(
         &self,
         input: &[f32],
@@ -1814,53 +1806,27 @@ impl NedoNet {
         let bs = &self.weights[b_off..b_off + out_d];
 
         if out_d >= 16 && out_d.is_multiple_of(16) {
-            let tiles = rows / 4;
-            for t in 0..tiles {
-                let r0 = t * 4;
-                let x0 = &input[r0 * in_d..(r0 + 1) * in_d];
-                let x1 = &input[(r0 + 1) * in_d..(r0 + 2) * in_d];
-                let x2 = &input[(r0 + 2) * in_d..(r0 + 3) * in_d];
-                let x3 = &input[(r0 + 3) * in_d..(r0 + 4) * in_d];
-
-                let mut o0 = 0usize;
-                while o0 < out_d {
-                    let b_arr: [f32; 16] = bs[o0..o0 + 16].try_into().unwrap();
-                    let mut acc = [b_arr; 4];
-                    for c in 0..in_d {
-                        let w_c: &[f32; 16] = wt[c * out_d + o0..c * out_d + o0 + 16]
-                            .try_into()
-                            .unwrap();
-                        let v0 = x0[c];
-                        let v1 = x1[c];
-                        let v2 = x2[c];
-                        let v3 = x3[c];
-                        for j in 0..16 {
-                            let wv = w_c[j];
-                            acc[0][j] += v0 * wv;
-                            acc[1][j] += v1 * wv;
-                            acc[2][j] += v2 * wv;
-                            acc[3][j] += v3 * wv;
-                        }
-                    }
-                    for rr in 0..4 {
-                        out[(r0 + rr) * out_d + o0..(r0 + rr) * out_d + o0 + 16]
-                            .copy_from_slice(&acc[rr]);
-                    }
-                    o0 += 16;
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: guarded by runtime feature detection of both `avx2` and `fma`;
+                // slice bounds are asserted inside `linear_rows_avx2_fma`.
+                unsafe {
+                    linear_rows_avx2_fma(input, rows, wt, bs, out_d, in_d, out);
                 }
+                return;
             }
-            for r in (tiles * 4)..rows {
-                let xr = &input[r * in_d..(r + 1) * in_d];
-                let yr = &mut out[r * out_d..(r + 1) * out_d];
-                yr.copy_from_slice(bs);
-                for (c, &xv) in xr.iter().enumerate() {
-                    let wc = &wt[c * out_d..(c + 1) * out_d];
-                    for (y, &wv) in yr.iter_mut().zip(wc) {
-                        *y += xv * wv;
-                    }
-                }
+            #[cfg(target_arch = "aarch64")]
+            {
+                linear_rows_neon(input, rows, wt, bs, out_d, in_d, out);
+                return;
             }
-            return;
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                linear_rows_scalar_tiled(input, rows, wt, bs, out_d, in_d, out);
+                return;
+            }
         }
 
         // Tail path for narrow heads (`out_d == 3`).
@@ -2088,12 +2054,294 @@ fn soft_clip(v: f64) -> f64 {
     10.0 * (v / 10.0).tanh()
 }
 
-#[inline]
-fn silu_f32(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
+/// Safe `MR=4 x NR=16` `i-k-j` fallback GEMM over pre-transposed `f32` weights (`[in_d, out_d]`).
+fn linear_rows_scalar_tiled(
+    input: &[f32],
+    rows: usize,
+    wt: &[f32],
+    bs: &[f32],
+    out_d: usize,
+    in_d: usize,
+    out: &mut [f32],
+) {
+    let tiles = rows / 4;
+    for t in 0..tiles {
+        let r0 = t * 4;
+        let x0 = &input[r0 * in_d..(r0 + 1) * in_d];
+        let x1 = &input[(r0 + 1) * in_d..(r0 + 2) * in_d];
+        let x2 = &input[(r0 + 2) * in_d..(r0 + 3) * in_d];
+        let x3 = &input[(r0 + 3) * in_d..(r0 + 4) * in_d];
+
+        let mut o0 = 0usize;
+        while o0 < out_d {
+            let b_arr: [f32; 16] = bs[o0..o0 + 16].try_into().unwrap();
+            let mut acc = [b_arr; 4];
+            for c in 0..in_d {
+                let w_c: &[f32; 16] = wt[c * out_d + o0..c * out_d + o0 + 16]
+                    .try_into()
+                    .unwrap();
+                let (v0, v1, v2, v3) = (x0[c], x1[c], x2[c], x3[c]);
+                for j in 0..16 {
+                    let wv = w_c[j];
+                    acc[0][j] += v0 * wv;
+                    acc[1][j] += v1 * wv;
+                    acc[2][j] += v2 * wv;
+                    acc[3][j] += v3 * wv;
+                }
+            }
+            for rr in 0..4 {
+                out[(r0 + rr) * out_d + o0..(r0 + rr) * out_d + o0 + 16]
+                    .copy_from_slice(&acc[rr]);
+            }
+            o0 += 16;
+        }
+    }
+    for r in (tiles * 4)..rows {
+        let xr = &input[r * in_d..(r + 1) * in_d];
+        let yr = &mut out[r * out_d..(r + 1) * out_d];
+        yr.copy_from_slice(bs);
+        for (c, &xv) in xr.iter().enumerate() {
+            let wc = &wt[c * out_d..(c + 1) * out_d];
+            for (y, &wv) in yr.iter_mut().zip(wc) {
+                *y += xv * wv;
+            }
+        }
+    }
 }
 
-/// Exact `erf` approximation in `f32` (Abramowitz & Stegun 7.1.26, max abs error `< 1.5e-7`).
+/// Runtime-dispatched AVX2+FMA `MR=4 x NR=16` micro-kernel (`8` YMM accumulators +
+/// `2` weight vectors + `4` broadcast scalars = `14/16` YMM registers, zero spills).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn linear_rows_avx2_fma(
+    input: &[f32],
+    rows: usize,
+    wt: &[f32],
+    bs: &[f32],
+    out_d: usize,
+    in_d: usize,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::{_mm256_fmadd_ps, _mm256_loadu_ps, _mm256_set1_ps, _mm256_storeu_ps};
+    assert!(out_d >= 16 && out_d.is_multiple_of(16));
+    assert!(input.len() >= rows * in_d);
+    assert!(wt.len() >= in_d * out_d);
+    assert!(bs.len() >= out_d);
+    assert!(out.len() >= rows * out_d);
+
+    let tiles = rows / 4;
+    let in_ptr = input.as_ptr();
+    let wt_ptr = wt.as_ptr();
+    let bs_ptr = bs.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+
+    for t in 0..tiles {
+        let r0 = t * 4;
+        let x0_base = r0 * in_d;
+        let x1_base = (r0 + 1) * in_d;
+        let x2_base = (r0 + 2) * in_d;
+        let x3_base = (r0 + 3) * in_d;
+
+        let mut o0 = 0usize;
+        while o0 < out_d {
+            // SAFETY: asserts above guarantee `o0 + 16 <= out_d <= bs.len()`,
+            // `c * out_d + o0 + 16 <= in_d * out_d <= wt.len()`,
+            // `(r0 + 3) * in_d + c < rows * in_d <= input.len()`, and
+            // `(r0 + 3) * out_d + o0 + 16 <= rows * out_d <= out.len()`.
+            unsafe {
+                let b0 = _mm256_loadu_ps(bs_ptr.add(o0));
+                let b1 = _mm256_loadu_ps(bs_ptr.add(o0 + 8));
+                let (mut a00, mut a01) = (b0, b1);
+                let (mut a10, mut a11) = (b0, b1);
+                let (mut a20, mut a21) = (b0, b1);
+                let (mut a30, mut a31) = (b0, b1);
+
+                for c in 0..in_d {
+                    let wp = wt_ptr.add(c * out_d + o0);
+                    let w0 = _mm256_loadu_ps(wp);
+                    let w1 = _mm256_loadu_ps(wp.add(8));
+
+                    let v0 = _mm256_set1_ps(*in_ptr.add(x0_base + c));
+                    let v1 = _mm256_set1_ps(*in_ptr.add(x1_base + c));
+                    let v2 = _mm256_set1_ps(*in_ptr.add(x2_base + c));
+                    let v3 = _mm256_set1_ps(*in_ptr.add(x3_base + c));
+
+                    a00 = _mm256_fmadd_ps(v0, w0, a00);
+                    a01 = _mm256_fmadd_ps(v0, w1, a01);
+                    a10 = _mm256_fmadd_ps(v1, w0, a10);
+                    a11 = _mm256_fmadd_ps(v1, w1, a11);
+                    a20 = _mm256_fmadd_ps(v2, w0, a20);
+                    a21 = _mm256_fmadd_ps(v2, w1, a21);
+                    a30 = _mm256_fmadd_ps(v3, w0, a30);
+                    a31 = _mm256_fmadd_ps(v3, w1, a31);
+                }
+
+                let y0 = out_ptr.add(r0 * out_d + o0);
+                _mm256_storeu_ps(y0, a00);
+                _mm256_storeu_ps(y0.add(8), a01);
+                let y1 = out_ptr.add((r0 + 1) * out_d + o0);
+                _mm256_storeu_ps(y1, a10);
+                _mm256_storeu_ps(y1.add(8), a11);
+                let y2 = out_ptr.add((r0 + 2) * out_d + o0);
+                _mm256_storeu_ps(y2, a20);
+                _mm256_storeu_ps(y2.add(8), a21);
+                let y3 = out_ptr.add((r0 + 3) * out_d + o0);
+                _mm256_storeu_ps(y3, a30);
+                _mm256_storeu_ps(y3.add(8), a31);
+            }
+            o0 += 16;
+        }
+    }
+
+    for r in (tiles * 4)..rows {
+        let xr_base = r * in_d;
+        let mut o0 = 0usize;
+        while o0 < out_d {
+            // SAFETY: same bounds as above for `r < rows`, `o0 + 16 <= out_d`, `c < in_d`.
+            unsafe {
+                let mut a0 = _mm256_loadu_ps(bs_ptr.add(o0));
+                let mut a1 = _mm256_loadu_ps(bs_ptr.add(o0 + 8));
+                for c in 0..in_d {
+                    let wp = wt_ptr.add(c * out_d + o0);
+                    let w0 = _mm256_loadu_ps(wp);
+                    let w1 = _mm256_loadu_ps(wp.add(8));
+                    let xv = _mm256_set1_ps(*in_ptr.add(xr_base + c));
+                    a0 = _mm256_fmadd_ps(xv, w0, a0);
+                    a1 = _mm256_fmadd_ps(xv, w1, a1);
+                }
+                let yr = out_ptr.add(r * out_d + o0);
+                _mm256_storeu_ps(yr, a0);
+                _mm256_storeu_ps(yr.add(8), a1);
+            }
+            o0 += 16;
+        }
+    }
+}
+
+/// Baseline NEON `MR=4 x NR=8` FMA micro-kernel for `aarch64` (Apple Silicon / ARM64).
+#[cfg(target_arch = "aarch64")]
+fn linear_rows_neon(
+    input: &[f32],
+    rows: usize,
+    wt: &[f32],
+    bs: &[f32],
+    out_d: usize,
+    in_d: usize,
+    out: &mut [f32],
+) {
+    use std::arch::aarch64::{vdupq_n_f32, vfmaq_f32, vld1q_f32, vst1q_f32};
+    assert!(out_d >= 8 && out_d.is_multiple_of(8));
+    assert!(input.len() >= rows * in_d);
+    assert!(wt.len() >= in_d * out_d);
+    assert!(bs.len() >= out_d);
+    assert!(out.len() >= rows * out_d);
+
+    let tiles = rows / 4;
+    let in_ptr = input.as_ptr();
+    let wt_ptr = wt.as_ptr();
+    let bs_ptr = bs.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+
+    for t in 0..tiles {
+        let r0 = t * 4;
+        let x0_base = r0 * in_d;
+        let x1_base = (r0 + 1) * in_d;
+        let x2_base = (r0 + 2) * in_d;
+        let x3_base = (r0 + 3) * in_d;
+        let mut o0 = 0usize;
+        while o0 < out_d {
+            // SAFETY: asserts above guarantee all 8-wide loads/stores stay within slices.
+            unsafe {
+                let b0 = vld1q_f32(bs_ptr.add(o0));
+                let b1 = vld1q_f32(bs_ptr.add(o0 + 4));
+                let (mut a00, mut a01) = (b0, b1);
+                let (mut a10, mut a11) = (b0, b1);
+                let (mut a20, mut a21) = (b0, b1);
+                let (mut a30, mut a31) = (b0, b1);
+                for c in 0..in_d {
+                    let wp = wt_ptr.add(c * out_d + o0);
+                    let w0 = vld1q_f32(wp);
+                    let w1 = vld1q_f32(wp.add(4));
+                    let v0 = vdupq_n_f32(*in_ptr.add(x0_base + c));
+                    let v1 = vdupq_n_f32(*in_ptr.add(x1_base + c));
+                    let v2 = vdupq_n_f32(*in_ptr.add(x2_base + c));
+                    let v3 = vdupq_n_f32(*in_ptr.add(x3_base + c));
+                    a00 = vfmaq_f32(a00, v0, w0);
+                    a01 = vfmaq_f32(a01, v0, w1);
+                    a10 = vfmaq_f32(a10, v1, w0);
+                    a11 = vfmaq_f32(a11, v1, w1);
+                    a20 = vfmaq_f32(a20, v2, w0);
+                    a21 = vfmaq_f32(a21, v2, w1);
+                    a30 = vfmaq_f32(a30, v3, w0);
+                    a31 = vfmaq_f32(a31, v3, w1);
+                }
+                let y0 = out_ptr.add(r0 * out_d + o0);
+                vst1q_f32(y0, a00);
+                vst1q_f32(y0.add(4), a01);
+                let y1 = out_ptr.add((r0 + 1) * out_d + o0);
+                vst1q_f32(y1, a10);
+                vst1q_f32(y1.add(4), a11);
+                let y2 = out_ptr.add((r0 + 2) * out_d + o0);
+                vst1q_f32(y2, a20);
+                vst1q_f32(y2.add(4), a21);
+                let y3 = out_ptr.add((r0 + 3) * out_d + o0);
+                vst1q_f32(y3, a30);
+                vst1q_f32(y3.add(4), a31);
+            }
+            o0 += 8;
+        }
+    }
+    for r in (tiles * 4)..rows {
+        let xr_base = r * in_d;
+        let mut o0 = 0usize;
+        while o0 < out_d {
+            // SAFETY: asserts above guarantee all 8-wide loads/stores stay within slices.
+            unsafe {
+                let mut a0 = vld1q_f32(bs_ptr.add(o0));
+                let mut a1 = vld1q_f32(bs_ptr.add(o0 + 4));
+                for c in 0..in_d {
+                    let wp = wt_ptr.add(c * out_d + o0);
+                    let w0 = vld1q_f32(wp);
+                    let w1 = vld1q_f32(wp.add(4));
+                    let xv = vdupq_n_f32(*in_ptr.add(xr_base + c));
+                    a0 = vfmaq_f32(a0, xv, w0);
+                    a1 = vfmaq_f32(a1, xv, w1);
+                }
+                let yr = out_ptr.add(r * out_d + o0);
+                vst1q_f32(yr, a0);
+                vst1q_f32(yr.add(4), a1);
+            }
+            o0 += 8;
+        }
+    }
+}
+
+/// Safe branchless degree-6 range-reduced `exp(x)` in `f32` (max rel err `2.14e-7` on `[-10, 10]`).
+/// Auto-vectorizes cleanly without `libm` calls.
+#[inline]
+fn fast_exp_f32(x: f32) -> f32 {
+    const LOG2E: f32 = std::f32::consts::LOG2_E;
+    const LN2_HI: f32 = 0.693_145_75;
+    const LN2_LO: f32 = 1.428_606_8e-6;
+    let xc = x.clamp(-87.0, 87.0);
+    let k = (xc * LOG2E + 0.5).floor().clamp(-126.0, 126.0);
+    let r = (xc - k * LN2_HI) - k * LN2_LO;
+    let p = ((((((1.0 / 720.0) * r + 1.0 / 120.0) * r + 1.0 / 24.0) * r + 1.0 / 6.0) * r + 0.5)
+        * r
+        + 1.0)
+        * r
+        + 1.0;
+    let pow2k = f32::from_bits(((k as i32 + 127) as u32) << 23);
+    p * pow2k
+}
+
+#[inline]
+fn silu_f32(x: f32) -> f32 {
+    x / (1.0 + fast_exp_f32(-x))
+}
+
+/// Exact `erf` approximation in `f32` (Abramowitz & Stegun 7.1.26, max abs error `< 1.5e-7`)
+/// using branchless [`fast_exp_f32`].
 #[inline]
 fn erf_approx_f32(x: f32) -> f32 {
     let sign = if x < 0.0 { -1.0 } else { 1.0 };
@@ -2102,12 +2350,153 @@ fn erf_approx_f32(x: f32) -> f32 {
     let poly = (((((1.0614054 * t - 1.453152) * t) + 1.4214137) * t - 0.28449674) * t
         + 0.2548296)
         * t;
-    sign * (1.0 - poly * (-ax * ax).exp())
+    sign * (1.0 - poly * fast_exp_f32(-ax * ax))
 }
 
 #[inline]
 fn gelu_exact_f32(x: f32) -> f32 {
     0.5 * x * (1.0 + erf_approx_f32(x * std::f32::consts::FRAC_1_SQRT_2))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fast_exp_avx2_fma(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::{
+        _mm256_add_epi32, _mm256_castsi256_ps, _mm256_cvttps_epi32, _mm256_floor_ps,
+        _mm256_fmadd_ps, _mm256_fnmadd_ps, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps,
+        _mm256_set1_epi32, _mm256_set1_ps, _mm256_slli_epi32,
+    };
+    let xc = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(-87.0)), _mm256_set1_ps(87.0));
+    let k = _mm256_min_ps(
+        _mm256_max_ps(
+            _mm256_floor_ps(_mm256_fmadd_ps(
+                xc,
+                _mm256_set1_ps(std::f32::consts::LOG2_E),
+                _mm256_set1_ps(0.5),
+            )),
+            _mm256_set1_ps(-126.0),
+        ),
+        _mm256_set1_ps(126.0),
+    );
+    let r = _mm256_fnmadd_ps(
+        k,
+        _mm256_set1_ps(1.428_606_8e-6),
+        _mm256_fnmadd_ps(k, _mm256_set1_ps(0.693_145_75), xc),
+    );
+    let mut p = _mm256_fmadd_ps(_mm256_set1_ps(1.0 / 720.0), r, _mm256_set1_ps(1.0 / 120.0));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0 / 24.0));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0 / 6.0));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0));
+    let pow2k = _mm256_castsi256_ps(_mm256_slli_epi32(
+        _mm256_add_epi32(_mm256_cvttps_epi32(k), _mm256_set1_epi32(127)),
+        23,
+    ));
+    _mm256_mul_ps(p, pow2k)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn apply_silu_avx2_fma(data: &mut [f32]) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_div_ps, _mm256_loadu_ps, _mm256_set1_ps, _mm256_storeu_ps,
+        _mm256_sub_ps,
+    };
+    let len = data.len();
+    let ptr = data.as_mut_ptr();
+    let one = _mm256_set1_ps(1.0);
+    let zero = _mm256_set1_ps(0.0);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len` guarantees valid 8-float load/store inside `data`.
+        unsafe {
+            let x = _mm256_loadu_ps(ptr.add(i));
+            let ex = fast_exp_avx2_fma(_mm256_sub_ps(zero, x));
+            let y = _mm256_div_ps(x, _mm256_add_ps(one, ex));
+            _mm256_storeu_ps(ptr.add(i), y);
+        }
+        i += 8;
+    }
+    for v in &mut data[i..] {
+        *v = silu_f32(*v);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn apply_gelu_avx2_fma(data: &mut [f32]) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_and_ps, _mm256_div_ps, _mm256_fmadd_ps, _mm256_loadu_ps,
+        _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_ps, _mm256_sub_ps, _mm256_xor_ps,
+    };
+    let len = data.len();
+    let ptr = data.as_mut_ptr();
+    let inv_sqrt2 = _mm256_set1_ps(std::f32::consts::FRAC_1_SQRT_2);
+    let half = _mm256_set1_ps(0.5);
+    let one = _mm256_set1_ps(1.0);
+    let zero = _mm256_set1_ps(0.0);
+    let abs_mask = _mm256_set1_ps(f32::from_bits(0x7FFF_FFFF));
+    let sign_mask = _mm256_set1_ps(f32::from_bits(0x8000_0000));
+    let p_a = _mm256_set1_ps(0.327_591_1);
+    let c5 = _mm256_set1_ps(1.061_405_4);
+    let c4 = _mm256_set1_ps(-1.453_152);
+    let c3 = _mm256_set1_ps(1.421_413_7);
+    let c2 = _mm256_set1_ps(-0.284_496_74);
+    let c1 = _mm256_set1_ps(0.254_829_6);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len` guarantees valid 8-float load/store inside `data`.
+        unsafe {
+            let x = _mm256_loadu_ps(ptr.add(i));
+            let xs = _mm256_mul_ps(x, inv_sqrt2);
+            let ax = _mm256_and_ps(xs, abs_mask);
+            let sgn = _mm256_and_ps(xs, sign_mask);
+            let t = _mm256_div_ps(one, _mm256_fmadd_ps(p_a, ax, one));
+            let mut poly = _mm256_fmadd_ps(c5, t, c4);
+            poly = _mm256_fmadd_ps(poly, t, c3);
+            poly = _mm256_fmadd_ps(poly, t, c2);
+            poly = _mm256_fmadd_ps(poly, t, c1);
+            poly = _mm256_mul_ps(poly, t);
+            let neg_ax2 = _mm256_sub_ps(zero, _mm256_mul_ps(ax, ax));
+            let e = _mm256_sub_ps(one, _mm256_mul_ps(poly, fast_exp_avx2_fma(neg_ax2)));
+            let erf = _mm256_xor_ps(e, sgn);
+            let y = _mm256_mul_ps(_mm256_mul_ps(half, x), _mm256_add_ps(one, erf));
+            _mm256_storeu_ps(ptr.add(i), y);
+        }
+        i += 8;
+    }
+    for v in &mut data[i..] {
+        *v = gelu_exact_f32(*v);
+    }
+}
+
+fn apply_silu_f32(data: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: guarded by runtime feature detection of both `avx2` and `fma`.
+        unsafe {
+            apply_silu_avx2_fma(data);
+        }
+        return;
+    }
+    for v in data {
+        *v = silu_f32(*v);
+    }
+}
+
+fn apply_gelu_f32(data: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: guarded by runtime feature detection of both `avx2` and `fma`.
+        unsafe {
+            apply_gelu_avx2_fma(data);
+        }
+        return;
+    }
+    for v in data {
+        *v = gelu_exact_f32(*v);
+    }
 }
 
 #[cfg(test)]
@@ -2954,7 +3343,7 @@ mod tests {
         assert!(diff_alpha < 1.0e-5, "alpha diff {diff_alpha:.3e}");
         assert!(diff_ls < 1.0e-5, "log_scale diff {diff_ls:.3e}");
 
-        // Compare scalar f64 dot vs packed f64 tiled vs packed f32 tiled (production).
+        // Compare scalar f64 dot vs scalar f32 tiled vs SIMD f32 (production) + stage profile breakdown.
         let iters = 40usize;
         let mut sink = 0.0f32;
         let t0 = std::time::Instant::now();
@@ -2965,11 +3354,68 @@ mod tests {
         let f64_dot_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let t1 = std::time::Instant::now();
+        let w = NEDO_WIDTH;
+        let mlp = 4 * w;
         for _ in 0..iters {
-            let (m, _, _, _) = run_f64_ref(true, &base_hist);
-            sink += m[0].x;
+            linear_rows_scalar_tiled(&scratch.features, n, &net.packed_f32[OFFSETS.enc0_w..OFFSETS.enc0_w + NEDO_IN_FEATURES * w], &net.weights[OFFSETS.enc0_b..OFFSETS.enc0_b + w], w, NEDO_IN_FEATURES, &mut scratch.tmp_w);
+            linear_rows_scalar_tiled(&scratch.tmp_w, n, &net.packed_f32[OFFSETS.enc1_w..OFFSETS.enc1_w + w * w], &net.weights[OFFSETS.enc1_b..OFFSETS.enc1_b + w], w, w, &mut scratch.h);
+            linear_rows_scalar_tiled(&scratch.tmp_w2, n, &net.packed_f32[OFFSETS.b_proj_w..OFFSETS.b_proj_w + w * w], &net.weights[OFFSETS.b_proj_b..OFFSETS.b_proj_b + w], w, w, &mut scratch.tmp_w);
+            linear_rows_scalar_tiled(&scratch.tmp_w, n, &net.packed_f32[OFFSETS.b_mlp0_w..OFFSETS.b_mlp0_w + w * mlp], &net.weights[OFFSETS.b_mlp0_b..OFFSETS.b_mlp0_b + mlp], mlp, w, &mut scratch.tmp_mlp);
+            linear_rows_scalar_tiled(&scratch.tmp_mlp, n, &net.packed_f32[OFFSETS.b_mlp1_w..OFFSETS.b_mlp1_w + mlp * w], &net.weights[OFFSETS.b_mlp1_b..OFFSETS.b_mlp1_b + w], w, mlp, &mut scratch.tmp_w);
+            linear_rows_scalar_tiled(&scratch.tmp_w, n, &net.packed_f32[OFFSETS.dir0_w..OFFSETS.dir0_w + w * w], &net.weights[OFFSETS.dir0_b..OFFSETS.dir0_b + w], w, w, &mut scratch.tmp_w2);
+            sink += scratch.tmp_w2[0];
         }
-        let f64_tiled_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let scalar_gemm_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let t_simd_g = std::time::Instant::now();
+        for _ in 0..iters {
+            net.linear_rows(&scratch.features, n, (OFFSETS.enc0_w, OFFSETS.enc0_b, w, NEDO_IN_FEATURES), &mut scratch.tmp_w);
+            net.linear_rows(&scratch.tmp_w, n, (OFFSETS.enc1_w, OFFSETS.enc1_b, w, w), &mut scratch.h);
+            net.linear_rows(&scratch.tmp_w2, n, (OFFSETS.b_proj_w, OFFSETS.b_proj_b, w, w), &mut scratch.tmp_w);
+            net.linear_rows(&scratch.tmp_w, n, (OFFSETS.b_mlp0_w, OFFSETS.b_mlp0_b, mlp, w), &mut scratch.tmp_mlp);
+            net.linear_rows(&scratch.tmp_mlp, n, (OFFSETS.b_mlp1_w, OFFSETS.b_mlp1_b, w, mlp), &mut scratch.tmp_w);
+            net.linear_rows(&scratch.tmp_w, n, (OFFSETS.dir0_w, OFFSETS.dir0_b, w, w), &mut scratch.tmp_w2);
+            sink += scratch.tmp_w2[0];
+        }
+        let simd_gemm_ms = t_simd_g.elapsed().as_secs_f64() * 1000.0;
+
+        let t_act = std::time::Instant::now();
+        for _ in 0..iters {
+            apply_silu_f32(&mut scratch.tmp_w);
+            apply_gelu_f32(&mut scratch.tmp_mlp);
+            apply_silu_f32(&mut scratch.tmp_w2);
+            sink += scratch.tmp_mlp[0];
+        }
+        let act_ms = t_act.elapsed().as_secs_f64() * 1000.0;
+
+        let t_ln = std::time::Instant::now();
+        for _ in 0..iters {
+            net.layer_norm_rows(&scratch.h, n, w, OFFSETS.b_ln1_w, OFFSETS.b_ln1_b, &mut scratch.tmp_w);
+            net.layer_norm_rows(&scratch.h, n, w, OFFSETS.b_ln2_w, OFFSETS.b_ln2_b, &mut scratch.tmp_w);
+            net.layer_norm_rows(&scratch.h, n, w, OFFSETS.out_ln_w, OFFSETS.out_ln_b, &mut scratch.tmp_w);
+            sink += scratch.tmp_w[0];
+        }
+        let ln_ms = t_ln.elapsed().as_secs_f64() * 1000.0;
+
+        let t_nb = std::time::Instant::now();
+        for _ in 0..iters {
+            graph.neighbor_mean_f32(&scratch.tmp_w, w, &mut scratch.tmp_w2);
+            sink += scratch.tmp_w2[0];
+        }
+        let nb_ms = t_nb.elapsed().as_secs_f64() * 1000.0;
+
+        // Verify fast_exp_f32 / silu_f32 / gelu_exact_f32 bounds on [-10, 10].
+        let mut max_exp_rel = 0.0f64;
+        let mut max_gelu_abs = 0.0f64;
+        let mut max_silu_abs = 0.0f64;
+        for i in 0..=4000 {
+            let x = -10.0f32 + 20.0 * (i as f32 / 4000.0);
+            let ex = f64::from(x).exp();
+            max_exp_rel = max_exp_rel.max((f64::from(fast_exp_f32(x)) - ex).abs() / ex.max(1.0e-30));
+            max_gelu_abs = max_gelu_abs.max((f64::from(gelu_exact_f32(x)) - gelu_exact_f64(f64::from(x))).abs());
+            max_silu_abs = max_silu_abs.max((f64::from(silu_f32(x)) - silu_f64(f64::from(x))).abs());
+        }
+        assert!(max_exp_rel < 1.0e-6 && max_gelu_abs < 1.0e-6 && max_silu_abs < 1.5e-6);
 
         let t2 = std::time::Instant::now();
         let mut h_b = base_hist;
@@ -2977,15 +3423,33 @@ mod tests {
             net.forward_into(&grad, &mut h_b, &pinned, &graph, &mut scratch, &mut moves_reuse);
             sink += moves_reuse[0].x;
         }
-        let f32_tiled_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        let backend = {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+                    "avx2+fma"
+                } else {
+                    "scalar_tiled"
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            { "neon" }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            { "scalar_tiled" }
+        };
         assert!(sink.is_finite());
         eprintln!(
-            "nedo_gemm_bench: verts={n} iters={iters} f64_dot={f64_dot_ms:.2}ms ({:.3}ms/it) f64_tiled={f64_tiled_ms:.2}ms ({:.3}ms/it, {:.2}x) f32_tiled={f32_tiled_ms:.2}ms ({:.3}ms/it, {:.2}x) max_diff=(moves={diff_moves:.3e},dirs={diff_dirs:.3e},alpha={diff_alpha:.3e},ls={diff_ls:.3e})",
+            "nedo_simd_bench ({backend}): verts={n} iters={iters} f64_dot={:.3}ms/it f32_total={:.3}ms/it ({:.2}x) | gemm_scalar={:.3} gemm_simd={:.3} ({:.2}x) act={:.3} ln={:.3} nb={:.3} ms/it | fast_err=(exp_rel={max_exp_rel:.2e},gelu={max_gelu_abs:.2e},silu={max_silu_abs:.2e}) | max_diff=(moves={diff_moves:.3e},dirs={diff_dirs:.3e},alpha={diff_alpha:.3e},ls={diff_ls:.3e})",
             f64_dot_ms / iters as f64,
-            f64_tiled_ms / iters as f64,
-            f64_dot_ms / f64_tiled_ms.max(1.0e-9),
-            f32_tiled_ms / iters as f64,
-            f64_dot_ms / f32_tiled_ms.max(1.0e-9),
+            total_ms / iters as f64,
+            f64_dot_ms / total_ms.max(1.0e-9),
+            scalar_gemm_ms / iters as f64,
+            simd_gemm_ms / iters as f64,
+            scalar_gemm_ms / simd_gemm_ms.max(1.0e-9),
+            act_ms / iters as f64,
+            ln_ms / iters as f64,
+            nb_ms / iters as f64,
         );
     }
 }
