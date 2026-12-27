@@ -53,8 +53,8 @@ pub const NEDO_WEIGHTS_BYTES: usize = NEDO_HEADER_BYTES + NEDO_PARAM_COUNT * 4;
 pub const MIN_LOG_SCALE: f32 = -20.0;
 /// Default initial per-axis step scale (`nedo/nn/network.py`).
 pub const DEFAULT_INITIAL_SCALE: f32 = 1.0e-4;
-/// PyTorch `nn.LayerNorm` default epsilon.
-const LN_EPS: f64 = 1.0e-5;
+/// PyTorch `nn.LayerNorm` default epsilon (`f32` hot path).
+const LN_EPS_F32: f32 = 1.0e-5;
 /// Exact match to `torch.finfo(torch.float32).tiny`.
 const F32_TINY: f64 = f32::MIN_POSITIVE as f64;
 
@@ -1142,8 +1142,34 @@ impl MeshGraph {
         self.component_lengths.len().max(1)
     }
 
-    /// Computes mean over each vertex's 1-ring neighbors (zero vector if degree == 0).
-    fn neighbor_mean(&self, x: &[f64], width: usize, out: &mut [f64]) {
+    /// Computes mean over each vertex's 1-ring neighbors in `f32` (zero vector if degree == 0).
+    fn neighbor_mean_f32(&self, x: &[f32], width: usize, out: &mut [f32]) {
+        let n = self.row_ptr.len().saturating_sub(1);
+        debug_assert_eq!(x.len(), n * width);
+        debug_assert_eq!(out.len(), n * width);
+        for v in 0..n {
+            let start = self.row_ptr[v] as usize;
+            let end = self.row_ptr[v + 1] as usize;
+            let dst = &mut out[v * width..(v + 1) * width];
+            dst.fill(0.0);
+            if end > start {
+                for &nb in &self.neighbors[start..end] {
+                    let src = &x[nb as usize * width..(nb as usize + 1) * width];
+                    for (d, &s) in dst.iter_mut().zip(src) {
+                        *d += s;
+                    }
+                }
+                let inv = 1.0 / (end - start) as f32;
+                for d in dst.iter_mut() {
+                    *d *= inv;
+                }
+            }
+        }
+    }
+
+    /// Computes mean over each vertex's 1-ring neighbors in `f64` (reference oracle).
+    #[cfg(test)]
+    fn neighbor_mean_f64(&self, x: &[f64], width: usize, out: &mut [f64]) {
         let n = self.row_ptr.len().saturating_sub(1);
         debug_assert_eq!(x.len(), n * width);
         debug_assert_eq!(out.len(), n * width);
@@ -1303,15 +1329,15 @@ pub struct NedoScratch {
     free_count: Vec<u64>,
     sq_sum: Vec<f64>,
     grad_rms: Vec<f64>,
-    features: Vec<f64>,
-    h: Vec<f64>,
-    tmp_w: Vec<f64>,
-    tmp_w2: Vec<f64>,
-    tmp_mlp: Vec<f64>,
-    dir_raw: Vec<f64>,
-    pooled: Vec<f64>,
-    scl_h: Vec<f64>,
-    scl_raw: Vec<f64>,
+    features: Vec<f32>,
+    h: Vec<f32>,
+    tmp_w: Vec<f32>,
+    tmp_w2: Vec<f32>,
+    tmp_mlp: Vec<f32>,
+    dir_raw: Vec<f32>,
+    pooled: Vec<f32>,
+    scl_h: Vec<f32>,
+    scl_raw: Vec<f32>,
     pub directions: Vec<Vec3>,
     pub alpha: Vec<f32>,
 }
@@ -1346,11 +1372,41 @@ impl NedoScratch {
 
 /// Single-block NeDO graph optimizer (`LearnedOptimizer(width=96, depth=1)`).
 ///
-/// Stored as a single flat row-major `Vec<f32>` of length [`NEDO_PARAM_COUNT`] (`113_574`)
-/// matching PyTorch parameter order in `nedo/nn/network.py`.
+/// `weights` keeps the exact flat row-major PyTorch `NEDO0001` buffer (`113_574` `f32`s);
+/// `packed_f32` stores pre-transposed `[in_d, out_d]` linear weight slices (same `OFFSETS`
+/// and `454 KB` L2-resident footprint) for cache-tiled `i-k-j` SIMD GEMMs.
 #[derive(Clone, Debug)]
 pub struct NedoNet {
     weights: Vec<f32>,
+    packed_f32: Vec<f32>,
+}
+
+/// Pre-transposes every linear weight matrix `[out_d, in_d]` -> `[in_d, out_d]` in place
+/// inside a matching `NEDO_PARAM_COUNT` buffer so biases/LayerNorms keep the same `OFFSETS`.
+fn pack_weights_f32(weights: &[f32]) -> Vec<f32> {
+    let mut packed = weights.to_vec();
+    let w = NEDO_WIDTH;
+    let mlp = 4 * w;
+    for (w_off, out_d, in_d) in [
+        (OFFSETS.enc0_w, w, NEDO_IN_FEATURES),
+        (OFFSETS.enc1_w, w, w),
+        (OFFSETS.b_proj_w, w, w),
+        (OFFSETS.b_mlp0_w, mlp, w),
+        (OFFSETS.b_mlp1_w, w, mlp),
+        (OFFSETS.dir0_w, w, w),
+        (OFFSETS.dir1_w, NEDO_OUT_FEATURES, w),
+        (OFFSETS.scl0_w, w, w),
+        (OFFSETS.scl1_w, NEDO_OUT_FEATURES, w),
+    ] {
+        let src = &weights[w_off..w_off + out_d * in_d];
+        let dst = &mut packed[w_off..w_off + out_d * in_d];
+        for o in 0..out_d {
+            for c in 0..in_d {
+                dst[c * out_d + o] = src[o * in_d + c];
+            }
+        }
+    }
+    packed
 }
 
 impl NedoNet {
@@ -1365,7 +1421,8 @@ impl NedoNet {
         if !weights.iter().all(|v| v.is_finite()) {
             return Err("NedoNet weights contain NaN or Inf");
         }
-        Ok(Self { weights })
+        let packed_f32 = pack_weights_f32(&weights);
+        Ok(Self { weights, packed_f32 })
     }
 
     /// Creates a deterministic initialized network matching NeDO's final-layer init:
@@ -1416,7 +1473,8 @@ impl NedoNet {
         weights[OFFSETS.scl1_w..OFFSETS.scl1_w + 3 * w].fill(0.0);
         weights[OFFSETS.scl1_b..OFFSETS.scl1_b + 3].fill(3.0_f32.ln());
 
-        Self { weights }
+        let packed_f32 = pack_weights_f32(&weights);
+        Self { weights, packed_f32 }
     }
 
     #[must_use]
@@ -1576,18 +1634,18 @@ impl NedoNet {
             let lu = if pinned[i] { Vec3::ZERO } else { history.last_update[i] };
             let base = i * NEDO_IN_FEATURES;
             let rg = scratch.raw_grad[i];
-            scratch.features[base] = soft_clip(f64::from(rg.x) / rms);
-            scratch.features[base + 1] = soft_clip(f64::from(rg.y) / rms);
-            scratch.features[base + 2] = soft_clip(f64::from(rg.z) / rms);
-            scratch.features[base + 3] = soft_clip(f64::from(lg.x) / rms);
-            scratch.features[base + 4] = soft_clip(f64::from(lg.y) / rms);
-            scratch.features[base + 5] = soft_clip(f64::from(lg.z) / rms);
-            scratch.features[base + 6] = soft_clip(f64::from(lu.x) / us[0]);
-            scratch.features[base + 7] = soft_clip(f64::from(lu.y) / us[1]);
-            scratch.features[base + 8] = soft_clip(f64::from(lu.z) / us[2]);
+            scratch.features[base] = soft_clip(f64::from(rg.x) / rms) as f32;
+            scratch.features[base + 1] = soft_clip(f64::from(rg.y) / rms) as f32;
+            scratch.features[base + 2] = soft_clip(f64::from(rg.z) / rms) as f32;
+            scratch.features[base + 3] = soft_clip(f64::from(lg.x) / rms) as f32;
+            scratch.features[base + 4] = soft_clip(f64::from(lg.y) / rms) as f32;
+            scratch.features[base + 5] = soft_clip(f64::from(lg.z) / rms) as f32;
+            scratch.features[base + 6] = soft_clip(f64::from(lu.x) / us[0]) as f32;
+            scratch.features[base + 7] = soft_clip(f64::from(lu.y) / us[1]) as f32;
+            scratch.features[base + 8] = soft_clip(f64::from(lu.z) / us[2]) as f32;
         }
 
-        // 2. Encode features -> MeanGraphBlock -> output LayerNorm.
+        // 2. Encode features -> MeanGraphBlock -> output LayerNorm (f32 packed tiled GEMM).
         let w = NEDO_WIDTH;
         let mlp = 4 * w;
 
@@ -1598,7 +1656,7 @@ impl NedoNet {
             &mut scratch.tmp_w,
         );
         for v in &mut scratch.tmp_w {
-            *v = silu(*v);
+            *v = silu_f32(*v);
         }
         self.linear_rows(&scratch.tmp_w, n, (OFFSETS.enc1_w, OFFSETS.enc1_b, w, w), &mut scratch.h);
 
@@ -1611,15 +1669,15 @@ impl NedoNet {
             OFFSETS.b_ln1_b,
             &mut scratch.tmp_w,
         );
-        graph.neighbor_mean(&scratch.tmp_w, w, &mut scratch.tmp_w2);
+        graph.neighbor_mean_f32(&scratch.tmp_w, w, &mut scratch.tmp_w2);
         self.linear_rows(
             &scratch.tmp_w2,
             n,
             (OFFSETS.b_proj_w, OFFSETS.b_proj_b, w, w),
             &mut scratch.tmp_w,
         );
-        for i in 0..scratch.h.len() {
-            scratch.h[i] += scratch.tmp_w[i];
+        for (hv, &tv) in scratch.h.iter_mut().zip(&scratch.tmp_w) {
+            *hv += tv;
         }
 
         // MeanGraphBlock: x += mlp(norm2(x))
@@ -1638,7 +1696,7 @@ impl NedoNet {
             &mut scratch.tmp_mlp,
         );
         for v in &mut scratch.tmp_mlp {
-            *v = gelu_exact(*v);
+            *v = gelu_exact_f32(*v);
         }
         self.linear_rows(
             &scratch.tmp_mlp,
@@ -1646,8 +1704,8 @@ impl NedoNet {
             (OFFSETS.b_mlp1_w, OFFSETS.b_mlp1_b, w, mlp),
             &mut scratch.tmp_w,
         );
-        for i in 0..scratch.h.len() {
-            scratch.h[i] += scratch.tmp_w[i];
+        for (hv, &tv) in scratch.h.iter_mut().zip(&scratch.tmp_w) {
+            *hv += tv;
         }
 
         // Output norm.
@@ -1668,7 +1726,7 @@ impl NedoNet {
             &mut scratch.tmp_w2,
         );
         for v in &mut scratch.tmp_w2 {
-            *v = silu(*v);
+            *v = silu_f32(*v);
         }
         self.linear_rows(
             &scratch.tmp_w2,
@@ -1678,9 +1736,9 @@ impl NedoNet {
         );
         for i in 0..n {
             scratch.directions[i] = Vec3::new(
-                scratch.dir_raw[i * 3].tanh() as f32,
-                scratch.dir_raw[i * 3 + 1].tanh() as f32,
-                scratch.dir_raw[i * 3 + 2].tanh() as f32,
+                scratch.dir_raw[i * 3].tanh(),
+                scratch.dir_raw[i * 3 + 1].tanh(),
+                scratch.dir_raw[i * 3 + 2].tanh(),
             );
         }
 
@@ -1690,14 +1748,15 @@ impl NedoNet {
             let cid = graph.component_ids[i] as usize;
             let src = &scratch.tmp_w[i * w..(i + 1) * w];
             let dst = &mut scratch.pooled[cid * w..(cid + 1) * w];
-            for c in 0..w {
-                dst[c] += src[c];
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d += s;
             }
         }
         for cid in 0..n_comp {
-            let len = f64::from(graph.component_lengths[cid].max(1));
-            for c in 0..w {
-                scratch.pooled[cid * w + c] /= len;
+            let inv_len = 1.0 / graph.component_lengths[cid].max(1) as f32;
+            let dst = &mut scratch.pooled[cid * w..(cid + 1) * w];
+            for d in dst {
+                *d *= inv_len;
             }
         }
         self.linear_rows(
@@ -1707,7 +1766,7 @@ impl NedoNet {
             &mut scratch.scl_h,
         );
         for v in &mut scratch.scl_h {
-            *v = silu(*v);
+            *v = silu_f32(*v);
         }
         self.linear_rows(
             &scratch.scl_h,
@@ -1724,9 +1783,9 @@ impl NedoNet {
                 2.0 * (scratch.scl_raw[cid * 3 + 2] / 2.0).tanh() - 1.0,
             ];
             let ls = Vec3::new(
-                (prev.x + ctrl[0] as f32).max(MIN_LOG_SCALE),
-                (prev.y + ctrl[1] as f32).max(MIN_LOG_SCALE),
-                (prev.z + ctrl[2] as f32).max(MIN_LOG_SCALE),
+                (prev.x + ctrl[0]).max(MIN_LOG_SCALE),
+                (prev.y + ctrl[1]).max(MIN_LOG_SCALE),
+                (prev.z + ctrl[2]).max(MIN_LOG_SCALE),
             );
             history.log_scale[cid] = ls;
             scratch.alpha[cid] = ((ls.x + ls.y + ls.z) / 3.0).exp();
@@ -1742,49 +1801,102 @@ impl NedoNet {
         history.last_update.copy_from_slice(out_moves);
     }
 
+    /// Cache-resident, safe, zero-`unsafe` `MR=4 x NR=16` `i-k-j` GEMM over pre-transposed
+    /// `f32` weights (`[in_d, out_d]`). Auto-vectorizes cleanly to SSE/AVX2/NEON FMAs.
     fn linear_rows(
         &self,
-        input: &[f64],
+        input: &[f32],
         rows: usize,
         (w_off, b_off, out_d, in_d): (usize, usize, usize, usize),
-        out: &mut [f64],
+        out: &mut [f32],
     ) {
-        let wt = &self.weights[w_off..w_off + out_d * in_d];
+        let wt = &self.packed_f32[w_off..w_off + in_d * out_d];
         let bs = &self.weights[b_off..b_off + out_d];
-        for r in 0..rows {
-            let x = &input[r * in_d..(r + 1) * in_d];
-            let y = &mut out[r * out_d..(r + 1) * out_d];
-            for o in 0..out_d {
-                let wr = &wt[o * in_d..(o + 1) * in_d];
-                let mut acc = f64::from(bs[o]);
-                for c in 0..in_d {
-                    acc += f64::from(wr[c]) * x[c];
+
+        if out_d >= 16 && out_d.is_multiple_of(16) {
+            let tiles = rows / 4;
+            for t in 0..tiles {
+                let r0 = t * 4;
+                let x0 = &input[r0 * in_d..(r0 + 1) * in_d];
+                let x1 = &input[(r0 + 1) * in_d..(r0 + 2) * in_d];
+                let x2 = &input[(r0 + 2) * in_d..(r0 + 3) * in_d];
+                let x3 = &input[(r0 + 3) * in_d..(r0 + 4) * in_d];
+
+                let mut o0 = 0usize;
+                while o0 < out_d {
+                    let b_arr: [f32; 16] = bs[o0..o0 + 16].try_into().unwrap();
+                    let mut acc = [b_arr; 4];
+                    for c in 0..in_d {
+                        let w_c: &[f32; 16] = wt[c * out_d + o0..c * out_d + o0 + 16]
+                            .try_into()
+                            .unwrap();
+                        let v0 = x0[c];
+                        let v1 = x1[c];
+                        let v2 = x2[c];
+                        let v3 = x3[c];
+                        for j in 0..16 {
+                            let wv = w_c[j];
+                            acc[0][j] += v0 * wv;
+                            acc[1][j] += v1 * wv;
+                            acc[2][j] += v2 * wv;
+                            acc[3][j] += v3 * wv;
+                        }
+                    }
+                    for rr in 0..4 {
+                        out[(r0 + rr) * out_d + o0..(r0 + rr) * out_d + o0 + 16]
+                            .copy_from_slice(&acc[rr]);
+                    }
+                    o0 += 16;
                 }
-                y[o] = acc;
+            }
+            for r in (tiles * 4)..rows {
+                let xr = &input[r * in_d..(r + 1) * in_d];
+                let yr = &mut out[r * out_d..(r + 1) * out_d];
+                yr.copy_from_slice(bs);
+                for (c, &xv) in xr.iter().enumerate() {
+                    let wc = &wt[c * out_d..(c + 1) * out_d];
+                    for (y, &wv) in yr.iter_mut().zip(wc) {
+                        *y += xv * wv;
+                    }
+                }
+            }
+            return;
+        }
+
+        // Tail path for narrow heads (`out_d == 3`).
+        for r in 0..rows {
+            let xr = &input[r * in_d..(r + 1) * in_d];
+            let yr = &mut out[r * out_d..(r + 1) * out_d];
+            yr.copy_from_slice(bs);
+            for (c, &xv) in xr.iter().enumerate() {
+                let wc = &wt[c * out_d..(c + 1) * out_d];
+                for (y, &wv) in yr.iter_mut().zip(wc) {
+                    *y += xv * wv;
+                }
             }
         }
     }
 
     fn layer_norm_rows(
         &self,
-        input: &[f64],
+        input: &[f32],
         rows: usize,
         width: usize,
         w_off: usize,
         b_off: usize,
-        out: &mut [f64],
+        out: &mut [f32],
     ) {
         let gamma = &self.weights[w_off..w_off + width];
         let beta = &self.weights[b_off..b_off + width];
-        let inv_w = 1.0 / width as f64;
+        let inv_w = 1.0 / width as f32;
         for r in 0..rows {
             let x = &input[r * width..(r + 1) * width];
             let y = &mut out[r * width..(r + 1) * width];
-            let mean: f64 = x.iter().sum::<f64>() * inv_w;
-            let var: f64 = x.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() * inv_w;
-            let inv_std = 1.0 / (var + LN_EPS).sqrt();
-            for c in 0..width {
-                y[c] = (x[c] - mean) * inv_std * f64::from(gamma[c]) + f64::from(beta[c]);
+            let mean: f32 = x.iter().copied().sum::<f32>() * inv_w;
+            let var: f32 = x.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() * inv_w;
+            let inv_std = 1.0 / (var + LN_EPS_F32).sqrt();
+            for ((dst, &xv), (&gv, &bv)) in y.iter_mut().zip(x).zip(gamma.iter().zip(beta)) {
+                *dst = (xv - mean) * inv_std * gv + bv;
             }
         }
     }
@@ -1977,13 +2089,36 @@ fn soft_clip(v: f64) -> f64 {
 }
 
 #[inline]
-fn silu(x: f64) -> f64 {
+fn silu_f32(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
-/// Exact `erf` approximation (Abramowitz & Stegun 7.1.26, max abs error `< 1.5e-7`).
+/// Exact `erf` approximation in `f32` (Abramowitz & Stegun 7.1.26, max abs error `< 1.5e-7`).
 #[inline]
-fn erf_approx(x: f64) -> f64 {
+fn erf_approx_f32(x: f32) -> f32 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let poly = (((((1.0614054 * t - 1.453152) * t) + 1.4214137) * t - 0.28449674) * t
+        + 0.2548296)
+        * t;
+    sign * (1.0 - poly * (-ax * ax).exp())
+}
+
+#[inline]
+fn gelu_exact_f32(x: f32) -> f32 {
+    0.5 * x * (1.0 + erf_approx_f32(x * std::f32::consts::FRAC_1_SQRT_2))
+}
+
+#[cfg(test)]
+#[inline]
+fn silu_f64(x: f64) -> f64 {
+    x / (1.0 + (-x).exp())
+}
+
+#[cfg(test)]
+#[inline]
+fn erf_approx_f64(x: f64) -> f64 {
     let sign = if x < 0.0 { -1.0 } else { 1.0 };
     let ax = x.abs();
     let t = 1.0 / (1.0 + 0.3275911 * ax);
@@ -1993,9 +2128,10 @@ fn erf_approx(x: f64) -> f64 {
     sign * (1.0 - poly * (-ax * ax).exp())
 }
 
+#[cfg(test)]
 #[inline]
-fn gelu_exact(x: f64) -> f64 {
-    0.5 * x * (1.0 + erf_approx(x * std::f64::consts::FRAC_1_SQRT_2))
+fn gelu_exact_f64(x: f64) -> f64 {
+    0.5 * x * (1.0 + erf_approx_f64(x * std::f64::consts::FRAC_1_SQRT_2))
 }
 
 #[cfg(test)]
@@ -2626,31 +2762,230 @@ mod tests {
         assert_eq!(hist_reuse.last_gradient, step_alloc.history.last_gradient);
         assert_eq!(hist_reuse.last_update, step_alloc.history.last_update);
 
-        // Micro-timing: 40 rounds on T-shirt mesh (`forward` vs `forward_into` reusing scratch).
+        // Micro-timing + accuracy oracle: original scalar f64 dot-product vs packed f64 tiled vs packed f32 tiled.
+        let linear_f64_dot = |weights: &[f32], input: &[f64], rows: usize, (w_off, b_off, out_d, in_d): (usize, usize, usize, usize), out: &mut [f64]| {
+            let wt = &weights[w_off..w_off + out_d * in_d];
+            let bs = &weights[b_off..b_off + out_d];
+            for r in 0..rows {
+                let x = &input[r * in_d..(r + 1) * in_d];
+                let y = &mut out[r * out_d..(r + 1) * out_d];
+                for o in 0..out_d {
+                    let wr = &wt[o * in_d..(o + 1) * in_d];
+                    let mut acc = f64::from(bs[o]);
+                    for c in 0..in_d {
+                        acc += f64::from(wr[c]) * x[c];
+                    }
+                    y[o] = acc;
+                }
+            }
+        };
+        let linear_f64_packed = |packed: &[f32], weights: &[f32], input: &[f64], rows: usize, (w_off, b_off, out_d, in_d): (usize, usize, usize, usize), out: &mut [f64]| {
+            let wt = &packed[w_off..w_off + in_d * out_d];
+            let bs = &weights[b_off..b_off + out_d];
+            if out_d >= 16 && out_d.is_multiple_of(16) {
+                let tiles = rows / 4;
+                for t in 0..tiles {
+                    let r0 = t * 4;
+                    let x0 = &input[r0 * in_d..(r0 + 1) * in_d];
+                    let x1 = &input[(r0 + 1) * in_d..(r0 + 2) * in_d];
+                    let x2 = &input[(r0 + 2) * in_d..(r0 + 3) * in_d];
+                    let x3 = &input[(r0 + 3) * in_d..(r0 + 4) * in_d];
+                    let mut o0 = 0usize;
+                    while o0 < out_d {
+                        let mut b_arr = [0.0f64; 16];
+                        for j in 0..16 {
+                            b_arr[j] = f64::from(bs[o0 + j]);
+                        }
+                        let mut acc = [b_arr; 4];
+                        for c in 0..in_d {
+                            let w_c = &wt[c * out_d + o0..c * out_d + o0 + 16];
+                            let (v0, v1, v2, v3) = (x0[c], x1[c], x2[c], x3[c]);
+                            for j in 0..16 {
+                                let wv = f64::from(w_c[j]);
+                                acc[0][j] += v0 * wv;
+                                acc[1][j] += v1 * wv;
+                                acc[2][j] += v2 * wv;
+                                acc[3][j] += v3 * wv;
+                            }
+                        }
+                        for rr in 0..4 {
+                            out[(r0 + rr) * out_d + o0..(r0 + rr) * out_d + o0 + 16]
+                                .copy_from_slice(&acc[rr]);
+                        }
+                        o0 += 16;
+                    }
+                }
+                for r in (tiles * 4)..rows {
+                    let xr = &input[r * in_d..(r + 1) * in_d];
+                    let yr = &mut out[r * out_d..(r + 1) * out_d];
+                    for o in 0..out_d {
+                        yr[o] = f64::from(bs[o]);
+                    }
+                    for c in 0..in_d {
+                        let wc = &wt[c * out_d..(c + 1) * out_d];
+                        let xv = xr[c];
+                        for o in 0..out_d {
+                            yr[o] += xv * f64::from(wc[o]);
+                        }
+                    }
+                }
+                return;
+            }
+            for r in 0..rows {
+                let xr = &input[r * in_d..(r + 1) * in_d];
+                let yr = &mut out[r * out_d..(r + 1) * out_d];
+                for o in 0..out_d {
+                    yr[o] = f64::from(bs[o]);
+                }
+                for c in 0..in_d {
+                    let wc = &wt[c * out_d..(c + 1) * out_d];
+                    let xv = xr[c];
+                    for o in 0..out_d {
+                        yr[o] += xv * f64::from(wc[o]);
+                    }
+                }
+            }
+        };
+        let ln_f64 = |weights: &[f32], input: &[f64], rows: usize, width: usize, w_off: usize, b_off: usize, out: &mut [f64]| {
+            let gamma = &weights[w_off..w_off + width];
+            let beta = &weights[b_off..b_off + width];
+            let inv_w = 1.0 / width as f64;
+            for r in 0..rows {
+                let x = &input[r * width..(r + 1) * width];
+                let y = &mut out[r * width..(r + 1) * width];
+                let mean: f64 = x.iter().sum::<f64>() * inv_w;
+                let var: f64 = x.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() * inv_w;
+                let inv_std = 1.0 / (var + 1.0e-5_f64).sqrt();
+                for c in 0..width {
+                    y[c] = (x[c] - mean) * inv_std * f64::from(gamma[c]) + f64::from(beta[c]);
+                }
+            }
+        };
+        let run_f64_ref = |use_packed: bool, hist: &NedoHistory| -> (Vec<Vec3>, Vec<Vec3>, Vec<f32>, Vec<Vec3>) {
+            let nc = graph.num_components();
+            let mut raw_grad = vec![Vec3::ZERO; n];
+            for i in 0..n {
+                raw_grad[i] = if pinned[i] { Vec3::ZERO } else { grad[i] };
+            }
+            let (mut peak, mut fc, mut sq, mut rms) = (vec![0.0; nc], vec![0u64; nc], vec![0.0; nc], vec![0.0; nc]);
+            component_free_rms_into(&raw_grad, &pinned, &graph.component_ids, nc, &mut peak, &mut fc, &mut sq, &mut rms);
+            let mut feats = vec![0.0f64; n * NEDO_IN_FEATURES];
+            for i in 0..n {
+                let cid = graph.component_ids[i] as usize;
+                let r = rms[cid];
+                let ls = hist.log_scale[cid];
+                let us = [f64::from(ls.x).exp().max(F32_TINY), f64::from(ls.y).exp().max(F32_TINY), f64::from(ls.z).exp().max(F32_TINY)];
+                let lg = if pinned[i] { Vec3::ZERO } else { hist.last_gradient[i] };
+                let lu = if pinned[i] { Vec3::ZERO } else { hist.last_update[i] };
+                let base = i * NEDO_IN_FEATURES;
+                let rg = raw_grad[i];
+                feats[base] = soft_clip(f64::from(rg.x) / r);
+                feats[base + 1] = soft_clip(f64::from(rg.y) / r);
+                feats[base + 2] = soft_clip(f64::from(rg.z) / r);
+                feats[base + 3] = soft_clip(f64::from(lg.x) / r);
+                feats[base + 4] = soft_clip(f64::from(lg.y) / r);
+                feats[base + 5] = soft_clip(f64::from(lg.z) / r);
+                feats[base + 6] = soft_clip(f64::from(lu.x) / us[0]);
+                feats[base + 7] = soft_clip(f64::from(lu.y) / us[1]);
+                feats[base + 8] = soft_clip(f64::from(lu.z) / us[2]);
+            }
+            let w = NEDO_WIDTH;
+            let mlp = 4 * w;
+            let (mut h, mut tw, mut tw2, mut tm) = (vec![0.0; n * w], vec![0.0; n * w], vec![0.0; n * w], vec![0.0; n * mlp]);
+            let lin = |inp: &[f64], rows: usize, spec: (usize, usize, usize, usize), out: &mut [f64]| {
+                if use_packed {
+                    linear_f64_packed(&net.packed_f32, &net.weights, inp, rows, spec, out);
+                } else {
+                    linear_f64_dot(&net.weights, inp, rows, spec, out);
+                }
+            };
+            lin(&feats, n, (OFFSETS.enc0_w, OFFSETS.enc0_b, w, NEDO_IN_FEATURES), &mut tw);
+            tw.iter_mut().for_each(|v| *v = silu_f64(*v));
+            lin(&tw, n, (OFFSETS.enc1_w, OFFSETS.enc1_b, w, w), &mut h);
+            ln_f64(&net.weights, &h, n, w, OFFSETS.b_ln1_w, OFFSETS.b_ln1_b, &mut tw);
+            graph.neighbor_mean_f64(&tw, w, &mut tw2);
+            lin(&tw2, n, (OFFSETS.b_proj_w, OFFSETS.b_proj_b, w, w), &mut tw);
+            for i in 0..h.len() { h[i] += tw[i]; }
+            ln_f64(&net.weights, &h, n, w, OFFSETS.b_ln2_w, OFFSETS.b_ln2_b, &mut tw);
+            lin(&tw, n, (OFFSETS.b_mlp0_w, OFFSETS.b_mlp0_b, mlp, w), &mut tm);
+            tm.iter_mut().for_each(|v| *v = gelu_exact_f64(*v));
+            lin(&tm, n, (OFFSETS.b_mlp1_w, OFFSETS.b_mlp1_b, w, mlp), &mut tw);
+            for i in 0..h.len() { h[i] += tw[i]; }
+            ln_f64(&net.weights, &h, n, w, OFFSETS.out_ln_w, OFFSETS.out_ln_b, &mut tw);
+            lin(&tw, n, (OFFSETS.dir0_w, OFFSETS.dir0_b, w, w), &mut tw2);
+            tw2.iter_mut().for_each(|v| *v = silu_f64(*v));
+            let mut dr = vec![0.0; n * 3];
+            lin(&tw2, n, (OFFSETS.dir1_w, OFFSETS.dir1_b, 3, w), &mut dr);
+            let dirs: Vec<Vec3> = (0..n).map(|i| Vec3::new(dr[i * 3].tanh() as f32, dr[i * 3 + 1].tanh() as f32, dr[i * 3 + 2].tanh() as f32)).collect();
+            let mut pooled = vec![0.0; nc * w];
+            for i in 0..n {
+                let cid = graph.component_ids[i] as usize;
+                for c in 0..w { pooled[cid * w + c] += tw[i * w + c]; }
+            }
+            for cid in 0..nc {
+                let len = f64::from(graph.component_lengths[cid].max(1));
+                for c in 0..w { pooled[cid * w + c] /= len; }
+            }
+            let (mut sh, mut sr) = (vec![0.0; nc * w], vec![0.0; nc * 3]);
+            lin(&pooled, nc, (OFFSETS.scl0_w, OFFSETS.scl0_b, w, w), &mut sh);
+            sh.iter_mut().for_each(|v| *v = silu_f64(*v));
+            lin(&sh, nc, (OFFSETS.scl1_w, OFFSETS.scl1_b, 3, w), &mut sr);
+            let mut new_ls = Vec::with_capacity(nc);
+            let mut alpha = Vec::with_capacity(nc);
+            for cid in 0..nc {
+                let prev = hist.log_scale[cid];
+                let ctrl = [2.0 * (sr[cid * 3] / 2.0).tanh() - 1.0, 2.0 * (sr[cid * 3 + 1] / 2.0).tanh() - 1.0, 2.0 * (sr[cid * 3 + 2] / 2.0).tanh() - 1.0];
+                let ls = Vec3::new((prev.x + ctrl[0] as f32).max(MIN_LOG_SCALE), (prev.y + ctrl[1] as f32).max(MIN_LOG_SCALE), (prev.z + ctrl[2] as f32).max(MIN_LOG_SCALE));
+                new_ls.push(ls);
+                alpha.push(((ls.x + ls.y + ls.z) / 3.0).exp());
+            }
+            let moves: Vec<Vec3> = (0..n).map(|i| { let ls = new_ls[graph.component_ids[i] as usize]; Vec3::new(ls.x.exp(), ls.y.exp(), ls.z.exp()) * dirs[i] }).collect();
+            (moves, dirs, alpha, new_ls)
+        };
+
+        let (ref_moves, ref_dirs, ref_alpha, ref_ls) = run_f64_ref(false, &base_hist);
+        let max_v3 = |a: &[Vec3], b: &[Vec3]| a.iter().zip(b).map(|(x, y)| (*x - *y).abs().max_element()).fold(0.0f32, f32::max);
+        let diff_moves = max_v3(&moves_reuse, &ref_moves);
+        let diff_dirs = max_v3(&scratch.directions, &ref_dirs);
+        let diff_alpha = scratch.alpha.iter().zip(&ref_alpha).map(|(x, y)| (*x - *y).abs()).fold(0.0f32, f32::max);
+        let diff_ls = max_v3(&hist_reuse.log_scale, &ref_ls);
+        assert!(diff_moves < 1.0e-5, "moves diff {diff_moves:.3e}");
+        assert!(diff_dirs < 1.0e-5, "dirs diff {diff_dirs:.3e}");
+        assert!(diff_alpha < 1.0e-5, "alpha diff {diff_alpha:.3e}");
+        assert!(diff_ls < 1.0e-5, "log_scale diff {diff_ls:.3e}");
+
+        // Compare scalar f64 dot vs packed f64 tiled vs packed f32 tiled (production).
         let iters = 40usize;
-        let t0 = std::time::Instant::now();
-        let mut h_a = base_hist.clone();
         let mut sink = 0.0f32;
+        let t0 = std::time::Instant::now();
         for _ in 0..iters {
-            let st = net.forward(&grad, &h_a, &pinned, &graph);
-            sink += st.moves[0].x;
-            h_a = st.history;
+            let (m, _, _, _) = run_f64_ref(false, &base_hist);
+            sink += m[0].x;
         }
-        let alloc_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let f64_dot_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            let (m, _, _, _) = run_f64_ref(true, &base_hist);
+            sink += m[0].x;
+        }
+        let f64_tiled_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let t2 = std::time::Instant::now();
         let mut h_b = base_hist;
         for _ in 0..iters {
             net.forward_into(&grad, &mut h_b, &pinned, &graph, &mut scratch, &mut moves_reuse);
             sink += moves_reuse[0].x;
         }
-        let reuse_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let f32_tiled_ms = t2.elapsed().as_secs_f64() * 1000.0;
         assert!(sink.is_finite());
         eprintln!(
-            "nedo_scratch_bench: verts={n} iters={iters} forward={alloc_ms:.2}ms ({:.3}ms/it) forward_into={reuse_ms:.2}ms ({:.3}ms/it) speedup={:.2}x",
-            alloc_ms / iters as f64,
-            reuse_ms / iters as f64,
-            alloc_ms / reuse_ms.max(1.0e-9),
+            "nedo_gemm_bench: verts={n} iters={iters} f64_dot={f64_dot_ms:.2}ms ({:.3}ms/it) f64_tiled={f64_tiled_ms:.2}ms ({:.3}ms/it, {:.2}x) f32_tiled={f32_tiled_ms:.2}ms ({:.3}ms/it, {:.2}x) max_diff=(moves={diff_moves:.3e},dirs={diff_dirs:.3e},alpha={diff_alpha:.3e},ls={diff_ls:.3e})",
+            f64_dot_ms / iters as f64,
+            f64_tiled_ms / iters as f64,
+            f64_dot_ms / f64_tiled_ms.max(1.0e-9),
+            f32_tiled_ms / iters as f64,
+            f64_dot_ms / f32_tiled_ms.max(1.0e-9),
         );
     }
 }
