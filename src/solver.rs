@@ -73,6 +73,53 @@ pub struct Body {
     pub tris: Vec<[u32; 3]>,
 }
 
+/// Flesh gives way: where two parts of the skin face each other with less than `need` metres
+/// between them, as the upper arm and the flank, both go back by half of what is missing. Without
+/// it the cloth between them has nowhere to be, and one of them comes out through the sleeve.
+/// `soft` says for each point whether it may give: not lips, lids and fingers.
+pub fn make_room(skin: &mut [Vec3], tris: &[[u32; 3]], need: f32, soft: &[bool]) {
+    /// Nothing gives more than this, metres, and parts deeper in each other are left as they are.
+    const MOST: f32 = 0.008;
+    let out = crate::trim::normals(skin, tris);
+    let cell = |p: Vec3| (p / 0.02).floor().as_ivec3();
+    let mut cells: HashMap<bevy_math::IVec3, Vec<u32>> = HashMap::new();
+    for (i, p) in skin.iter().enumerate().filter(|(i, _)| soft[*i]) {
+        cells.entry(cell(*p)).or_default().push(i as u32);
+    }
+    let reach = need + 2.0 * MOST;
+    let mut back: Vec<f32> = skin.iter().zip(&out).zip(soft).map(|((p, n), soft)| {
+        if !soft {
+            return 0.0;
+        }
+        let (lo, hi) = (cell(*p - reach), cell(*p + reach));
+        let mut gap = f32::MAX;
+        for x in lo.x..=hi.x {
+            for y in lo.y..=hi.y {
+                for z in lo.z..=hi.z {
+                    for j in cells.get(&bevy_math::IVec3::new(x, y, z)).into_iter().flatten() {
+                        let to = skin[*j as usize] - *p;
+                        let far = to.dot(*n);
+                        if out[*j as usize].dot(*n) < -0.4 && far > -2.0 * MOST && (to - *n * far).length_squared() < 0.012 * 0.012 {
+                            gap = gap.min(far);
+                        }
+                    }
+                }
+            }
+        }
+        (0.5 * (need - gap)).clamp(0.0, MOST)
+    }).collect();
+    // no step between what gives and what does not
+    for _ in 0..3 {
+        let mut sum = vec![(0.0f32, 0.0f32); skin.len()];
+        for t in tris {
+            let all: f32 = t.iter().map(|i| back[*i as usize]).sum();
+            t.iter().for_each(|i| { let s = &mut sum[*i as usize]; *s = (s.0 + all / 3.0, s.1 + 1.0); });
+        }
+        back.iter_mut().zip(sum).zip(soft).filter(|(_, soft)| **soft).for_each(|((b, (s, n)), _)| *b = b.max(s / n.max(1.0)));
+    }
+    skin.iter_mut().zip(out).zip(back).for_each(|((p, n), b)| *p -= n * b);
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Weave {
     ids: [u32; 3],
@@ -1011,5 +1058,27 @@ mod tests {
         assert!(top < 0.12 && c.at.iter().all(|p| p.y > -0.001), "lies {top} m high");
         let upper = c.at.iter().filter(|p| p.y > 0.0026).count();
         assert!(upper > c.at.len() / 8, "only {upper} of {} points lie on others", c.at.len());
+    }
+
+    /// Two plates that face each other, 2 mm apart, let a sleeve between them; one alone stays.
+    #[test]
+    fn flesh_makes_room_for_a_sleeve() {
+        let plate = |z: f32, up: bool, from: u32| {
+            let at: Vec<Vec3> = (0..121).map(|i| Vec3::new((i % 11) as f32 * 0.01, (i / 11) as f32 * 0.01, z)).collect();
+            let tris: Vec<[u32; 3]> = (0..100).flat_map(|k| {
+                let a = from + k / 10 * 11 + k % 10;
+                let t = [[a, a + 1, a + 12], [a, a + 12, a + 11]];
+                t.map(|[a, b, c]| if up { [a, b, c] } else { [a, c, b] })
+            }).collect();
+            (at, tris)
+        };
+        let ((mut at, mut tris), (more, other)) = (plate(0.0, true, 0), plate(0.002, false, 121));
+        let mut alone = at.clone();
+        make_room(&mut alone, &tris, 0.008, &[true; 121]);
+        assert_eq!(alone, at);
+        at.extend(more);
+        tris.extend(other);
+        make_room(&mut at, &tris, 0.008, &[true; 242]);
+        assert!((at[121 + 60].z - at[60].z - 0.008).abs() < 1e-4, "{}", at[121 + 60].z - at[60].z);
     }
 }
