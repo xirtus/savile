@@ -167,6 +167,7 @@ Savile is MPL-2.0, so nothing from the GPL ones goes in.
 | [FreeSewing](https://github.com/freesewing/freesewing) | MIT | Drafts of a tee, a fitted knit top, a dress shirt; ease defaults; solving the sleeve cap |
 | [GarmentCode](https://github.com/maria-korosteleva/GarmentCode) | MIT | Pieces and seams as programs, list of body measures. Its set of 115,000 garments is CC BY 4.0; we don't need the files |
 | [PatternSoft](https://github.com/drytrix/patternsoft) | MIT | Live checks of seams and fit, how to take each measure |
+| [NeDO](https://github.com/zhojyu/nedo) | Apache-2.0 | Moving cloth with a very small neural network, without cloth going through cloth. Code only: its trained files come from bodies that may not be used commercially. Task: Foreplay issue 1070 |
 | [FormFabric](https://github.com/nodemode-dev/formfabric) | Apache-2.0 | A cloth solver on the graphics card, experimental |
 | [Seamly2D](https://github.com/FashionFreedom/Seamly2D), [Rustle3D](https://github.com/jbm-home/rustle3d) | GPL-3.0 | Ideas only |
 | [ClothDesignUnrealPlugin](https://github.com/marisalieb/ClothDesignUnrealPlugin) | none | Ideas only: Draw, Edit, Sew. Nobody has to install it. It has straight seams only, no darts, no fit to a body |
