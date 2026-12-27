@@ -197,6 +197,10 @@ const SQUEEZED_OUT: f32 = 0.010;
 /// Skin that faces cloth from the other side squeezes it when it is this near, metres.
 const SQUEEZES: f32 = 0.015;
 
+/// How much of its way back a held point goes in one small step. A quarter lets the waistband of
+/// shorts slip off the hips of somebody who swings their legs.
+const GRIPS: f32 = 0.6;
+
 /// Most threads that cloth is worked out on; 0: one for each core.
 static THREADS: AtomicUsize = AtomicUsize::new(0);
 
@@ -509,7 +513,7 @@ impl Cloth {
                 let q = body.tris[*t as usize].map(|i| place(i, s1));
                 let out = (q[1] - q[0]).cross(q[2] - q[0]).normalize_or(Vec3::Y);
                 let p = &mut self.at[*i as usize];
-                *p += (blend(q, *w) + out * *off - *p) * 0.25;
+                *p += (blend(q, *w) + out * *off - *p) * GRIPS;
             }
             for (i, j, far) in &self.buttons {
                 let (i, j) = (*i as usize, *j as usize);
