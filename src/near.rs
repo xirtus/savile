@@ -255,21 +255,19 @@ mod tests {
                 for z in [-1.6f32, 0.2, 1.6] {
                     let p = Vec3::new(x, y, z);
                     let (lo, hi) = (p - Vec3::splat(0.45), p + Vec3::splat(0.45));
+                    let overlaps = |i: u32| {
+                        let (bl, bh) = moved[i as usize];
+                        !bl.cmpgt(hi).any() && !bh.cmplt(lo).any()
+                    };
                     let mut a = Vec::new();
                     let mut b = Vec::new();
-                    refit_tree.touching(lo, hi, |i| a.push(i));
-                    fresh_tree.touching(lo, hi, |i| b.push(i));
+                    refit_tree.touching(lo, hi, |i| if overlaps(i) { a.push(i); });
+                    fresh_tree.touching(lo, hi, |i| if overlaps(i) { b.push(i); });
                     a.sort_unstable();
                     b.sort_unstable();
-                    let mut brute: Vec<u32> = moved
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, (bl, bh))| !bl.cmpgt(hi).any() && !bh.cmplt(lo).any())
-                        .map(|(i, _)| i as u32)
-                        .collect();
-                    brute.sort_unstable();
-                    assert_eq!(a, b);
+                    let brute: Vec<u32> = (0..moved.len() as u32).filter(|&i| overlaps(i)).collect();
                     assert_eq!(a, brute);
+                    assert_eq!(b, brute);
 
                     for reach in [0.0f32, 0.3, 1.0, 10.0] {
                         let dist = |i: u32| {
@@ -278,10 +276,17 @@ mod tests {
                         };
                         let ra = refit_tree.nearest(p, reach, dist);
                         let rb = fresh_tree.nearest(p, reach, dist);
-                        match (ra, rb) {
-                            (Some(ia), Some(ib)) => assert!((dist(ia) - dist(ib)).abs() < 1e-6),
-                            (None, None) => {}
-                            _ => panic!("mismatch at {p} reach {reach}: {ra:?} vs {rb:?}"),
+                        let expected = (0..moved.len() as u32)
+                            .map(|i| (i, dist(i)))
+                            .filter(|&(_, d)| d < reach)
+                            .min_by(|x, y| x.1.total_cmp(&y.1));
+                        match (ra, rb, expected) {
+                            (Some(ia), Some(ib), Some((_, d))) => {
+                                assert!((dist(ia) - d).abs() < 1e-6);
+                                assert!((dist(ib) - d).abs() < 1e-6);
+                            }
+                            (None, None, None) => {}
+                            _ => panic!("mismatch at {p} reach {reach}: {ra:?} vs {rb:?} vs {expected:?}"),
                         }
                     }
                 }

@@ -1243,7 +1243,8 @@ mod tests {
         };
         let mut g = sheet(0.14, 0.14, 0.02);
         for p in &mut g.at {
-            *p += Vec3::new(-0.07, 0.03, 0.0);
+            let (x, z) = (p.x - 0.07, p.y - 0.07);
+            *p = Vec3::new(x, 0.006 + x * 0.04, z);
         }
         let (from0, tris2) = plate(1, 0.0, 0.04);
         let (to0, _) = plate(1, 0.002, 0.04);
@@ -1251,7 +1252,7 @@ mod tests {
 
         let mut cached = Cloth::new();
         cached.wear(&g, &Fabric::LINEN);
-        let held_pts: Vec<u32> = (0..g.at.len() as u32).filter(|i| g.at[*i as usize].y > 0.16).collect();
+        let held_pts: Vec<u32> = (0..g.at.len() as u32).filter(|i| g.at[*i as usize].x < -0.055).collect();
         cached.hold(held_pts.into_iter(), &body0);
         let mut fresh = cached.clone();
 
