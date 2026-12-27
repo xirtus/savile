@@ -27,7 +27,8 @@
 //!    adjacency from `Cloth::edge_list()`), producing per-vertex moves and
 //!    per-garment adaptive step scales.
 
-use crate::solver::{Cloth, Hinge, Weave};
+use crate::near::{Tree, between_edges, on_triangle};
+use crate::solver::{Body, Cloth, Hinge, Weave, Whole};
 use bevy_math::{DVec3, Vec3};
 
 /// Hidden width of NeDO's published single-block graph optimizer.
@@ -95,6 +96,28 @@ pub fn hinge_normals(cloth: &Cloth, x: &[Vec3]) -> Vec<Vec3> {
             ((b - a).cross(c - a) + (d - a).cross(b - a)).normalize_or_zero()
         })
         .collect()
+}
+
+/// Updates each hinge's permanent plastic crease `set` once per completed step
+/// using Savile's yield rule (`Cloth::bend`).
+pub fn update_hinge_creases(cloth: &mut Cloth, x: &[Vec3], h: f32) {
+    assert_eq!(x.len(), cloth.at.len(), "x length must match cloth vertex count");
+    for g in cloth.hinge_elements_mut() {
+        let [a, b, c, d] = g.ids.map(|i| x[i as usize]);
+        let off = a * g.k[0] + b * g.k[1] + c * g.k[2] + d * g.k[3];
+        let up = ((b - a).cross(c - a) + (d - a).cross(b - a)).normalize_or_zero();
+        let bent = off.dot(up);
+        let most = g.crease[0] * g.area / 3.0;
+        if (bent - g.set).abs() > most {
+            let go = (bent - g.set) - most.copysign(bent - g.set);
+            let (set, share) = (g.set + go * (h * 6.0), g.crease[1] * bent.abs());
+            g.set = if set.abs() > g.set.abs() {
+                set.clamp(-share.max(g.set.abs()), share.max(g.set.abs()))
+            } else {
+                set
+            };
+        }
+    }
 }
 
 /// Evaluates Savile's potential energy and analytic gradient in `f64` precision.
@@ -246,6 +269,733 @@ fn accumulate_hinge(
     for j in 0..4 {
         grad[ids[j]] += r * (k_b * ks[j]);
     }
+}
+
+/// Parameters for asymmetric body-wins Divide-and-Truncate (DAT).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DatConfig {
+    /// Conservative truncation factor in `(0, 1]` applied to separating-plane hit fractions.
+    pub gamma: f64,
+    /// Extra skin clearance added on top of `cloth.thicknesses()[i]` (metres).
+    pub body_margin: f64,
+    /// Broadphase inflation margin for cloth-cloth swept AABB queries (metres).
+    pub cloth_broadphase_margin: f64,
+    /// Maximum push-out distance when a moving body overtakes a cloth vertex (metres).
+    pub max_body_push: f64,
+}
+
+impl Default for DatConfig {
+    fn default() -> Self {
+        Self {
+            gamma: 0.9,
+            body_margin: 0.0015,
+            cloth_broadphase_margin: 0.002,
+            max_body_push: 0.05,
+        }
+    }
+}
+
+/// Summary counters returned by [`apply_body_wins_and_cloth_dat`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DatStats {
+    pub body_clamped: usize,
+    pub body_pushed: usize,
+    pub cloth_clamped: usize,
+    pub min_cloth_step_frac: f64,
+}
+
+/// Summary metrics returned by [`nedo_step`] and [`nedo_step_descent`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NedoStepReport {
+    pub initial_energy: f64,
+    pub final_energy: f64,
+    pub rounds: usize,
+    pub body_clamped: usize,
+    pub body_pushed: usize,
+    pub cloth_clamped: usize,
+    pub min_cloth_step_frac: f64,
+}
+
+const SEP_SMALL_LEN_EPS: f64 = 1.0e-12;
+const SEP_BASE_EPS: f64 = 1.0e-7;
+const SEP_F64_ULP_FACTOR: f64 = 64.0;
+
+#[derive(Clone, Copy, Debug)]
+struct SepPlane {
+    normal: DVec3,
+    support_neg: DVec3,
+    gap: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SweptTri {
+    a0: DVec3,
+    b0: DVec3,
+    c0: DVec3,
+    a1: DVec3,
+    b1: DVec3,
+    c1: DVec3,
+}
+
+#[inline]
+fn separation_eps(scale: f64) -> f64 {
+    SEP_BASE_EPS.max(SEP_F64_ULP_FACTOR * f64::EPSILON * scale.max(1.0))
+}
+
+#[inline]
+fn pair_eps(a: DVec3, b: DVec3, c: DVec3, d: DVec3) -> f64 {
+    let s1 = a.abs().max_element().max(b.abs().max_element());
+    let s2 = c.abs().max_element().max(d.abs().max_element());
+    separation_eps(s1.max(s2))
+}
+
+fn certify_separator(raw_n: DVec3, pos: &[DVec3], neg: &[DVec3]) -> Option<SepPlane> {
+    let len = raw_n.length();
+    if len <= SEP_SMALL_LEN_EPS || !len.is_finite() {
+        return None;
+    }
+    let n = raw_n / len;
+    let origin = neg[0];
+    let mut pos_min = f64::INFINITY;
+    for &p in pos {
+        pos_min = pos_min.min(n.dot(p - origin));
+    }
+    let mut neg_max = 0.0f64;
+    let mut support_neg = origin;
+    for &q in neg.iter().skip(1) {
+        let proj = n.dot(q - origin);
+        if proj > neg_max {
+            neg_max = proj;
+            support_neg = q;
+        }
+    }
+    let gap = pos_min - neg_max;
+    (gap > 0.0).then_some(SepPlane {
+        normal: n,
+        support_neg,
+        gap,
+    })
+}
+
+fn certify_unoriented(axis: DVec3, pos: &[DVec3], neg: &[DVec3]) -> Option<SepPlane> {
+    certify_separator(axis, pos, neg).or_else(|| certify_separator(-axis, pos, neg))
+}
+
+fn feature_cross(u: DVec3, v: DVec3) -> DVec3 {
+    let u2 = u.length_squared();
+    let v2 = v.length_squared();
+    if u2 <= SEP_SMALL_LEN_EPS * SEP_SMALL_LEN_EPS || v2 <= SEP_SMALL_LEN_EPS * SEP_SMALL_LEN_EPS {
+        return DVec3::ZERO;
+    }
+    let c = u.cross(v);
+    let c2 = c.length_squared();
+    if c2 <= 1.0e-12 * u2 * v2 {
+        DVec3::ZERO
+    } else {
+        c / c2.sqrt()
+    }
+}
+
+fn closest_on_segment(p: DVec3, a: DVec3, b: DVec3) -> DVec3 {
+    let d = b - a;
+    let d2 = d.length_squared();
+    if d2 <= SEP_SMALL_LEN_EPS * SEP_SMALL_LEN_EPS {
+        return a;
+    }
+    let t = (p - a).dot(d) / d2;
+    a + d * t.clamp(0.0, 1.0)
+}
+
+fn vt_separator(v: DVec3, tri: [DVec3; 3], eps: f64) -> Option<SepPlane> {
+    let pos = [v];
+    let (w, diff) = on_triangle(v.as_vec3(), tri[0].as_vec3(), tri[1].as_vec3(), tri[2].as_vec3());
+    let _ = w;
+    let mut best = certify_unoriented(diff.as_dvec3(), &pos, &tri);
+    if let Some(s) = best
+        && s.gap >= 2.0 * eps
+    {
+        return best;
+    }
+    let face_n = feature_cross(tri[1] - tri[0], tri[2] - tri[0]);
+    let axes = [
+        face_n,
+        face_n.cross(tri[1] - tri[0]),
+        face_n.cross(tri[2] - tri[0]),
+        face_n.cross(tri[2] - tri[1]),
+    ];
+    for axis in axes {
+        if let Some(cand) = certify_unoriented(axis, &pos, &tri)
+            && best.is_none_or(|b| cand.gap > b.gap)
+        {
+            best = Some(cand);
+        }
+    }
+    best
+}
+
+fn ee_separator(ea: [DVec3; 2], eb: [DVec3; 2], eps: f64) -> Option<SepPlane> {
+    let (_s, _t, diff) = between_edges(
+        ea[0].as_vec3(),
+        ea[1].as_vec3(),
+        eb[0].as_vec3(),
+        eb[1].as_vec3(),
+    );
+    let axis0 = diff.as_dvec3();
+    let mut best = certify_unoriented(axis0, &ea, &eb);
+    if let Some(s) = best
+        && s.gap >= 2.0 * eps
+    {
+        return best;
+    }
+    let da = ea[1] - ea[0];
+    let db = eb[1] - eb[0];
+    let da2 = da.length_squared();
+    let db2 = db.length_squared();
+    let proj_a = if da2 > SEP_SMALL_LEN_EPS * SEP_SMALL_LEN_EPS {
+        axis0 - da * (axis0.dot(da) / da2)
+    } else {
+        DVec3::ZERO
+    };
+    let proj_b = if db2 > SEP_SMALL_LEN_EPS * SEP_SMALL_LEN_EPS {
+        axis0 - db * (axis0.dot(db) / db2)
+    } else {
+        DVec3::ZERO
+    };
+    let axes = [
+        feature_cross(db, da),
+        ea[0] - closest_on_segment(ea[0], eb[0], eb[1]),
+        ea[1] - closest_on_segment(ea[1], eb[0], eb[1]),
+        closest_on_segment(eb[0], ea[0], ea[1]) - eb[0],
+        closest_on_segment(eb[1], ea[0], ea[1]) - eb[1],
+        proj_a,
+        proj_b,
+    ];
+    for axis in axes {
+        if let Some(cand) = certify_unoriented(axis, &ea, &eb)
+            && best.is_none_or(|b| cand.gap > b.gap)
+        {
+            best = Some(cand);
+        }
+    }
+    best
+}
+
+/// Computes the Newton DAT dividing plane `(point, ratio)` separating `+n` and `-n` features.
+fn division_plane(
+    sep: SepPlane,
+    pos_approach: f64,
+    neg_approach: f64,
+    eps: f64,
+) -> DVec3 {
+    let mut ratio = 0.5;
+    if sep.gap >= 2.0 * eps {
+        let total = pos_approach + neg_approach;
+        if total > 0.0 {
+            ratio = neg_approach / total;
+        }
+        let lo = 0.05_f64.max(eps / sep.gap).min(0.5);
+        ratio = ratio.clamp(lo, 1.0 - lo);
+    }
+    sep.support_neg + sep.normal * (ratio * sep.gap)
+}
+
+/// Conservative step fraction in `[0, 1]` before `v + t * dv` crosses `(n, plane_pt)`.
+fn plane_truncation_t(v: DVec3, dv: DVec3, n: DVec3, plane_pt: DVec3, gamma: f64) -> f64 {
+    let s0 = n.dot(v - plane_pt);
+    let s1 = s0 + n.dot(dv);
+    if s0 < 0.0 {
+        return if s1 >= s0 { 1.0 } else { 0.0 };
+    }
+    if s1 >= 0.0 {
+        return 1.0;
+    }
+    (s0 / (s0 - s1) * gamma).clamp(0.0, 1.0)
+}
+
+/// Exact-in-practice continuous collision time of a moving vertex against a moving triangle.
+///
+/// Brackets sign changes of the signed tetrahedron volume `vol(t)` over `[0, 1]` and refines
+/// with bisection; verifies triangle containment with small grazing tolerance at the root.
+fn swept_vertex_moving_tri_toi(p0: DVec3, p1: DVec3, tri: SweptTri) -> Option<f64> {
+    let eval_vol = |t: f64| -> f64 {
+        let p = p0.lerp(p1, t);
+        let a = tri.a0.lerp(tri.a1, t);
+        let b = tri.b0.lerp(tri.b1, t);
+        let c = tri.c0.lerp(tri.c1, t);
+        (p - a).dot((b - a).cross(c - a))
+    };
+    let inside_at = |t: f64| -> bool {
+        let p = p0.lerp(p1, t);
+        let a = tri.a0.lerp(tri.a1, t);
+        let b = tri.b0.lerp(tri.b1, t);
+        let c = tri.c0.lerp(tri.c1, t);
+        let ab = b - a;
+        let ac = c - a;
+        let n = ab.cross(ac);
+        let n2 = n.length_squared();
+        if n2 <= 1.0e-20 {
+            return false;
+        }
+        let ap = p - a;
+        let inv = 1.0 / n2;
+        let u = ap.cross(ac).dot(n) * inv;
+        let v = ab.cross(ap).dot(n) * inv;
+        let tol = 1.0e-3;
+        u >= -tol && v >= -tol && (u + v) <= 1.0 + tol
+    };
+
+    const SAMPLES: usize = 8;
+    let mut t_prev = 0.0;
+    let mut v_prev = eval_vol(0.0);
+    if v_prev.abs() <= 1.0e-14 && inside_at(0.0) {
+        return Some(0.0);
+    }
+    for s in 1..=SAMPLES {
+        let t_cur = s as f64 / SAMPLES as f64;
+        let v_cur = eval_vol(t_cur);
+        if (v_prev > 0.0 && v_cur <= 0.0) || (v_prev < 0.0 && v_cur >= 0.0) {
+            let (mut lo, mut hi, mut vlo) = (t_prev, t_cur, v_prev);
+            for _ in 0..18 {
+                let mid = 0.5 * (lo + hi);
+                let vm = eval_vol(mid);
+                if (vlo > 0.0 && vm <= 0.0) || (vlo < 0.0 && vm >= 0.0) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                    vlo = vm;
+                }
+            }
+            let t_hit = 0.5 * (lo + hi);
+            if inside_at(t_hit) {
+                return Some(t_hit);
+            }
+        }
+        t_prev = t_cur;
+        v_prev = v_cur;
+    }
+    None
+}
+
+fn swept_bounds(pts: &[Vec3], disp: &[Vec3], pad: f32) -> (Vec3, Vec3) {
+    let mut lo = Vec3::MAX;
+    let mut hi = Vec3::MIN;
+    for (&p, &d) in pts.iter().zip(disp) {
+        let q = p + d;
+        lo = lo.min(p.min(q));
+        hi = hi.max(p.max(q));
+    }
+    (lo - pad, hi + pad)
+}
+
+/// Asymmetric **body-wins** Divide-and-Truncate (DAT):
+/// 1. Body motion `body.from -> body.to` is strictly kinematic and **never** modified.
+/// 2. Cloth moves passing through a moving body triangle are truncated by swept CCD TOI,
+///    and vertices overtaken by the advancing skin are pushed onto the outside of `body.to`.
+/// 3. Resulting cloth displacements are then truncated by certified cloth-cloth VT/EE
+///    separating planes so no cloth-cloth crossings are introduced.
+pub fn apply_body_wins_and_cloth_dat(
+    cloth: &Cloth,
+    body: &Body,
+    x: &[Vec3],
+    dx: &mut [Vec3],
+    cfg: DatConfig,
+) -> DatStats {
+    let n = cloth.at.len();
+    assert_eq!(x.len(), n);
+    assert_eq!(dx.len(), n);
+    let mut stats = DatStats {
+        min_cloth_step_frac: 1.0,
+        ..DatStats::default()
+    };
+    let thick = cloth.thicknesses();
+    let gamma = cfg.gamma.clamp(0.05, 1.0);
+
+    // Phase 1: Kinematic body-wins swept CCD + overtaken-vertex surface push-out.
+    if !body.tris.is_empty() && !body.from.is_empty() && body.from.len() == body.to.len() {
+        let body_tree = Tree::new(body.tris.len(), |t| {
+            let ids = body.tris[t as usize];
+            let p0 = ids.map(|i| body.from[i as usize]);
+            let d = ids.map(|i| body.to[i as usize] - body.from[i as usize]);
+            swept_bounds(&p0, &d, 0.0)
+        });
+        let end_tree = Tree::new(body.tris.len(), |t| {
+            let ids = body.tris[t as usize];
+            let p1 = ids.map(|i| body.to[i as usize]);
+            let lo = p1[0].min(p1[1]).min(p1[2]);
+            let hi = p1[0].max(p1[1]).max(p1[2]);
+            (lo, hi)
+        });
+
+        for i in 0..n {
+            if cloth.light[i] <= 0.0 {
+                dx[i] = Vec3::ZERO;
+                continue;
+            }
+            let p0 = x[i];
+            let p1 = p0 + dx[i];
+            let min_dist = f64::from(thick[i]) + cfg.body_margin;
+            let pad = min_dist as f32 + 0.002;
+            let lo = p0.min(p1) - pad;
+            let hi = p0.max(p1) + pad;
+
+            let mut best_t = 1.0f64;
+            body_tree.touching(lo, hi, |t| {
+                let ids = body.tris[t as usize];
+                let st = SweptTri {
+                    a0: body.from[ids[0] as usize].as_dvec3(),
+                    b0: body.from[ids[1] as usize].as_dvec3(),
+                    c0: body.from[ids[2] as usize].as_dvec3(),
+                    a1: body.to[ids[0] as usize].as_dvec3(),
+                    b1: body.to[ids[1] as usize].as_dvec3(),
+                    c1: body.to[ids[2] as usize].as_dvec3(),
+                };
+                if let Some(t_hit) = swept_vertex_moving_tri_toi(p0.as_dvec3(), p1.as_dvec3(), st) {
+                    let t_safe = (t_hit * gamma).clamp(0.0, 1.0);
+                    if t_safe < best_t {
+                        best_t = t_safe;
+                    }
+                }
+            });
+            if best_t < 1.0 {
+                dx[i] *= best_t as f32;
+                stats.body_clamped += 1;
+            }
+
+            // If the kinematic body still overtook `p0 + dx[i]` at `body.to`, push cloth out along skin normal.
+            let cand = p0 + dx[i];
+            let reach = (cfg.max_body_push + min_dist) as f32;
+            let mut closest_tri: Option<(u32, Vec3, Vec3, f64)> = None;
+            end_tree.nearest(cand, reach, |t| {
+                let ids = body.tris[t as usize];
+                let q = ids.map(|j| body.to[j as usize]);
+                let (_w, diff) = on_triangle(cand, q[0], q[1], q[2]);
+                let dist = diff.length();
+                let n_to = (q[1] - q[0]).cross(q[2] - q[0]).normalize_or_zero();
+                let p_from_q = ids.map(|j| body.from[j as usize]);
+                let n_from = (p_from_q[1] - p_from_q[0]).cross(p_from_q[2] - p_from_q[0]).normalize_or_zero();
+                if n_to != Vec3::ZERO {
+                    let signed_from = (p0 - p_from_q[0]).dot(n_from);
+                    let signed_to = (cand - q[0]).dot(n_to);
+                    // Detect either crossing from outside -> inside OR resting closer than clearance.
+                    if (signed_from >= -0.005 || signed_to >= -0.01) && signed_to < min_dist as f32 {
+                        let d_f = f64::from(dist);
+                        if closest_tri.is_none_or(|c| d_f < c.3) {
+                            closest_tri = Some((t, q[0] + (cand - q[0]) - diff, n_to, d_f));
+                        }
+                    }
+                }
+                dist
+            });
+            if let Some((_t, q_on_tri, n_to, _d)) = closest_tri {
+                let signed = (cand - q_on_tri).dot(n_to);
+                let push = (min_dist as f32 - signed).clamp(0.0, cfg.max_body_push as f32);
+                if push > 0.0 {
+                    dx[i] += n_to * push;
+                    stats.body_pushed += 1;
+                }
+            }
+        }
+    }
+
+    // Phase 2: Cloth-cloth certified separating-plane DAT (VT + EE).
+    let (cloth_clamped, min_frac) = truncate_cloth_cloth_dat(cloth, x, dx, cfg);
+    stats.cloth_clamped = cloth_clamped;
+    stats.min_cloth_step_frac = min_frac;
+    stats
+}
+
+/// Truncates `dx` using certified VT and EE dividing planes so cloth cannot cross itself.
+pub fn truncate_cloth_cloth_dat(
+    cloth: &Cloth,
+    x: &[Vec3],
+    dx: &mut [Vec3],
+    cfg: DatConfig,
+) -> (usize, f64) {
+    let n = cloth.at.len();
+    if n == 0 {
+        return (0, 1.0);
+    }
+    let gamma = cfg.gamma.clamp(0.05, 1.0);
+    let pad = cfg.cloth_broadphase_margin as f32;
+    let tris = &cloth.tris;
+    let edges = cloth.edge_list();
+
+    let tri_tree = Tree::new(tris.len(), |t| {
+        let ids = tris[t as usize];
+        let p = ids.map(|i| x[i as usize]);
+        let d = ids.map(|i| dx[i as usize]);
+        swept_bounds(&p, &d, 0.0)
+    });
+    let edge_tree = Tree::new(edges.len(), |e| {
+        let ids = edges[e as usize];
+        let p = ids.map(|i| x[i as usize]);
+        let d = ids.map(|i| dx[i as usize]);
+        swept_bounds(&p, &d, 0.0)
+    });
+
+    let mut t_lim = vec![1.0f64; n];
+
+    // Vertex vs Triangle (VT).
+    for v in 0..n {
+        let pv = x[v];
+        let dv = dx[v];
+        let lo = pv.min(pv + dv) - pad;
+        let hi = pv.max(pv + dv) + pad;
+        let pv_d = pv.as_dvec3();
+        let dv_d = dv.as_dvec3();
+        tri_tree.touching(lo, hi, |t| {
+            let ids = tris[t as usize];
+            if ids.contains(&(v as u32)) {
+                return;
+            }
+            let tri_d = ids.map(|i| x[i as usize].as_dvec3());
+            let dtri_d = ids.map(|i| dx[i as usize].as_dvec3());
+            let eps = pair_eps(pv_d, tri_d[0], tri_d[1], tri_d[2]);
+            let Some(sep) = vt_separator(pv_d, tri_d, eps) else {
+                return;
+            };
+            let pos_app = (-sep.normal.dot(dv_d)).max(0.0);
+            let neg_app = sep
+                .normal
+                .dot(dtri_d[0])
+                .max(sep.normal.dot(dtri_d[1]))
+                .max(sep.normal.dot(dtri_d[2]))
+                .max(0.0);
+            let plane = division_plane(sep, pos_app, neg_app, eps);
+            t_lim[v] = t_lim[v].min(plane_truncation_t(pv_d, dv_d, sep.normal, plane, gamma));
+            let neg_n = -sep.normal;
+            for k in 0..3 {
+                let idx = ids[k] as usize;
+                t_lim[idx] = t_lim[idx].min(plane_truncation_t(tri_d[k], dtri_d[k], neg_n, plane, gamma));
+            }
+        });
+    }
+
+    // Edge vs Edge (EE).
+    for e in 0..edges.len() {
+        let [a0, a1] = edges[e];
+        let ea = [x[a0 as usize], x[a1 as usize]];
+        let da = [dx[a0 as usize], dx[a1 as usize]];
+        let (lo, hi) = swept_bounds(&ea, &da, pad);
+        let ea_d = [ea[0].as_dvec3(), ea[1].as_dvec3()];
+        let da_d = [da[0].as_dvec3(), da[1].as_dvec3()];
+        edge_tree.touching(lo, hi, |f| {
+            if (f as usize) <= e {
+                return;
+            }
+            let [b0, b1] = edges[f as usize];
+            if a0 == b0 || a0 == b1 || a1 == b0 || a1 == b1 {
+                return;
+            }
+            let eb_d = [x[b0 as usize].as_dvec3(), x[b1 as usize].as_dvec3()];
+            let db_d = [dx[b0 as usize].as_dvec3(), dx[b1 as usize].as_dvec3()];
+            let eps = pair_eps(ea_d[0], ea_d[1], eb_d[0], eb_d[1]);
+            let Some(sep) = ee_separator(ea_d, eb_d, eps) else {
+                return;
+            };
+            let pos_app = (-sep.normal.dot(da_d[0])).max(-sep.normal.dot(da_d[1])).max(0.0);
+            let neg_app = sep.normal.dot(db_d[0]).max(sep.normal.dot(db_d[1])).max(0.0);
+            let plane = division_plane(sep, pos_app, neg_app, eps);
+            for (idx, p, d) in [(a0 as usize, ea_d[0], da_d[0]), (a1 as usize, ea_d[1], da_d[1])] {
+                t_lim[idx] = t_lim[idx].min(plane_truncation_t(p, d, sep.normal, plane, gamma));
+            }
+            let neg_n = -sep.normal;
+            for (idx, p, d) in [(b0 as usize, eb_d[0], db_d[0]), (b1 as usize, eb_d[1], db_d[1])] {
+                t_lim[idx] = t_lim[idx].min(plane_truncation_t(p, d, neg_n, plane, gamma));
+            }
+        });
+    }
+
+    let mut clamped = 0usize;
+    let mut min_frac = 1.0f64;
+    for i in 0..n {
+        if t_lim[i] < 1.0 {
+            dx[i] *= t_lim[i] as f32;
+            clamped += 1;
+            min_frac = min_frac.min(t_lim[i]);
+        }
+    }
+    (clamped, min_frac)
+}
+
+/// Runs one closed-loop NeDO step using [`NedoNet`], `Whole` rigid-body transport,
+/// asymmetric body-wins DAT, cloth-cloth DAT, and step-end plastic crease writeback.
+pub fn nedo_step(
+    cloth: &mut Cloth,
+    body: &Body,
+    dt: f32,
+    rounds: usize,
+    net: &NedoNet,
+    history: &mut NedoHistory,
+    cfg: DatConfig,
+) -> NedoStepReport {
+    let n = cloth.at.len();
+    let x_start = cloth.at.clone();
+    let y_pred = predicted_positions(cloth, dt);
+    let frozen_normals = hinge_normals(cloth, &x_start);
+    let graph = MeshGraph::from_cloth(cloth);
+    let pinned: Vec<bool> = cloth.light.iter().map(|&l| l <= 0.0).collect();
+
+    let mut x_cur = x_start.clone();
+    let mut report = NedoStepReport {
+        rounds,
+        min_cloth_step_frac: 1.0,
+        ..NedoStepReport::default()
+    };
+
+    // Rigid body-frame warm start so DAT operates on residual deformation.
+    if !body.from.is_empty() && body.from.len() == body.to.len() {
+        let whole = Whole::new(body, 1);
+        let mut dx_rigid: Vec<Vec3> = (0..n)
+            .map(|i| if pinned[i] { Vec3::ZERO } else { whole.way(x_cur[i], 0.0) })
+            .collect();
+        let st = apply_body_wins_and_cloth_dat(cloth, body, &x_cur, &mut dx_rigid, cfg);
+        for i in 0..n {
+            x_cur[i] += dx_rigid[i];
+        }
+        report.body_clamped += st.body_clamped;
+        report.body_pushed += st.body_pushed;
+        report.cloth_clamped += st.cloth_clamped;
+        report.min_cloth_step_frac = report.min_cloth_step_frac.min(st.min_cloth_step_frac);
+    }
+
+    let mut grad = vec![Vec3::ZERO; n];
+    report.initial_energy = energy_and_grad(cloth, &x_cur, &y_pred, dt, &frozen_normals, &mut grad).total();
+
+    for _ in 0..rounds {
+        energy_and_grad(cloth, &x_cur, &y_pred, dt, &frozen_normals, &mut grad);
+        let step = net.forward(&grad, history, &pinned, &graph);
+        *history = step.history;
+        let mut dx = step.moves;
+        for i in 0..n {
+            if pinned[i] {
+                dx[i] = Vec3::ZERO;
+            }
+        }
+        let st = apply_body_wins_and_cloth_dat(cloth, body, &x_cur, &mut dx, cfg);
+        for i in 0..n {
+            x_cur[i] += dx[i];
+        }
+        report.body_clamped += st.body_clamped;
+        report.body_pushed += st.body_pushed;
+        report.cloth_clamped += st.cloth_clamped;
+        report.min_cloth_step_frac = report.min_cloth_step_frac.min(st.min_cloth_step_frac);
+    }
+
+    report.final_energy = energy_and_grad(cloth, &x_cur, &y_pred, dt, &frozen_normals, &mut grad).total();
+    update_hinge_creases(cloth, &x_cur, dt);
+    cloth.at = x_cur;
+    let inv_dt = 1.0 / dt.max(1.0e-8);
+    for i in 0..n {
+        cloth.speed[i] = if pinned[i] {
+            Vec3::ZERO
+        } else {
+            (cloth.at[i] - x_start[i]) * inv_dt
+        };
+    }
+    report
+}
+
+/// Runs one closed-loop step using backtracked steepest descent + body-wins/cloth-cloth DAT.
+///
+/// Serves as the energy-decreasing baseline alongside [`nedo_step`] before trained weights land.
+pub fn nedo_step_descent(
+    cloth: &mut Cloth,
+    body: &Body,
+    dt: f32,
+    rounds: usize,
+    cfg: DatConfig,
+) -> NedoStepReport {
+    let n = cloth.at.len();
+    let x_start = cloth.at.clone();
+    let y_pred = predicted_positions(cloth, dt);
+    let frozen_normals = hinge_normals(cloth, &x_start);
+    let pinned: Vec<bool> = cloth.light.iter().map(|&l| l <= 0.0).collect();
+
+    let mut x_cur = x_start.clone();
+    let mut report = NedoStepReport {
+        rounds,
+        min_cloth_step_frac: 1.0,
+        ..NedoStepReport::default()
+    };
+
+    if !body.from.is_empty() && body.from.len() == body.to.len() {
+        let whole = Whole::new(body, 1);
+        let mut dx_rigid: Vec<Vec3> = (0..n)
+            .map(|i| if pinned[i] { Vec3::ZERO } else { whole.way(x_cur[i], 0.0) })
+            .collect();
+        let st = apply_body_wins_and_cloth_dat(cloth, body, &x_cur, &mut dx_rigid, cfg);
+        for i in 0..n {
+            x_cur[i] += dx_rigid[i];
+        }
+        report.body_clamped += st.body_clamped;
+        report.body_pushed += st.body_pushed;
+        report.cloth_clamped += st.cloth_clamped;
+        report.min_cloth_step_frac = report.min_cloth_step_frac.min(st.min_cloth_step_frac);
+    }
+
+    let mut grad = vec![Vec3::ZERO; n];
+    let mut cur_e = energy_and_grad(cloth, &x_cur, &y_pred, dt, &frozen_normals, &mut grad).total();
+    report.initial_energy = cur_e;
+
+    for _ in 0..rounds {
+        let mut g_norm2 = 0.0f64;
+        for g in &grad {
+            g_norm2 += f64::from(g.length_squared());
+        }
+        if g_norm2 <= 1.0e-18 {
+            break;
+        }
+        // Start from mass-scaled implicit step size, backtracking via Armijo line search.
+        let mut step_scale = dt * dt;
+        let mut accepted = false;
+        let mut scratch = vec![Vec3::ZERO; n];
+        let mut cand = vec![Vec3::ZERO; n];
+        for _ in 0..16 {
+            let mut dx: Vec<Vec3> = (0..n)
+                .map(|i| {
+                    if pinned[i] {
+                        Vec3::ZERO
+                    } else {
+                        -grad[i] * (cloth.light[i] * step_scale)
+                    }
+                })
+                .collect();
+            let st = apply_body_wins_and_cloth_dat(cloth, body, &x_cur, &mut dx, cfg);
+            for i in 0..n {
+                cand[i] = x_cur[i] + dx[i];
+            }
+            let cand_e = energy_and_grad(cloth, &cand, &y_pred, dt, &frozen_normals, &mut scratch).total();
+            if cand_e < cur_e {
+                x_cur.copy_from_slice(&cand);
+                grad.copy_from_slice(&scratch);
+                cur_e = cand_e;
+                report.body_clamped += st.body_clamped;
+                report.body_pushed += st.body_pushed;
+                report.cloth_clamped += st.cloth_clamped;
+                report.min_cloth_step_frac = report.min_cloth_step_frac.min(st.min_cloth_step_frac);
+                accepted = true;
+                break;
+            }
+            step_scale *= 0.5;
+        }
+        if !accepted {
+            break;
+        }
+    }
+
+    report.final_energy = cur_e;
+    update_hinge_creases(cloth, &x_cur, dt);
+    cloth.at = x_cur;
+    let inv_dt = 1.0 / dt.max(1.0e-8);
+    for i in 0..n {
+        cloth.speed[i] = if pinned[i] {
+            Vec3::ZERO
+        } else {
+            (cloth.at[i] - x_start[i]) * inv_dt
+        };
+    }
+    report
 }
 
 /// CSR graph adjacency and connected components matching NeDO's `MeshGraph`.
@@ -1036,5 +1786,210 @@ mod tests {
         let s_zero = net2.forward(&zero_grad, &hist, &pinned, &graph);
         assert!(s_zero.moves.iter().all(|m| m.is_finite()));
         assert!(s_zero.alpha.iter().all(|a| a.is_finite() && *a > 0.0));
+    }
+
+    fn uv_sphere(center: Vec3, radius: f32, rings: usize, segs: usize) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+        let mut verts = Vec::with_capacity(2 + (rings - 1) * segs);
+        verts.push(center + Vec3::new(0.0, radius, 0.0)); // top pole = 0
+        for r in 1..rings {
+            let theta = std::f32::consts::PI * r as f32 / rings as f32;
+            let (st, ct) = theta.sin_cos();
+            for s in 0..segs {
+                let phi = std::f32::consts::TAU * s as f32 / segs as f32;
+                let (sp, cp) = phi.sin_cos();
+                verts.push(center + Vec3::new(radius * st * cp, radius * ct, radius * st * sp));
+            }
+        }
+        let bot = verts.len() as u32;
+        verts.push(center - Vec3::new(0.0, radius, 0.0));
+
+        let mut tris = Vec::new();
+        for s in 0..segs {
+            let sn = (s + 1) % segs;
+            tris.push([0, 1 + sn as u32, 1 + s as u32]);
+        }
+        for r in 0..rings - 2 {
+            let row0 = 1 + (r * segs) as u32;
+            let row1 = row0 + segs as u32;
+            for s in 0..segs {
+                let sn = (s + 1) % segs;
+                tris.push([row0 + s as u32, row0 + sn as u32, row1 + sn as u32]);
+                tris.push([row0 + s as u32, row1 + sn as u32, row1 + s as u32]);
+            }
+        }
+        let last_row = 1 + ((rings - 2) * segs) as u32;
+        for s in 0..segs {
+            let sn = (s + 1) % segs;
+            tris.push([bot, last_row + s as u32, last_row + sn as u32]);
+        }
+        (verts, tris)
+    }
+
+    fn flat_horizontal_sheet(w: f32, h: f32, edge: f32, y: f32) -> crate::Sewn {
+        let mut s = sheet(w, h, edge);
+        for p in &mut s.at {
+            *p = Vec3::new(p.x - 0.5 * w, y, p.y - 0.5 * h);
+        }
+        s
+    }
+
+    #[test]
+    fn body_wins_dat_truncates_cloth_and_preserves_moving_body() {
+        let g = flat_horizontal_sheet(0.24, 0.24, 0.06, 0.10);
+        let mut cloth = Cloth::new();
+        cloth.wear(&g, &Fabric::JERSEY);
+        let radius = 0.06f32;
+        let (from, tris) = uv_sphere(Vec3::new(0.0, 0.02, 0.0), radius, 12, 20);
+        let to_center = Vec3::new(0.0, 0.10, 0.0);
+        let to: Vec<Vec3> = from.iter().map(|&p| p + Vec3::new(0.0, 0.08, 0.0)).collect();
+        let body = Body { from: from.clone(), to: to.clone(), tris };
+
+        let x = cloth.at.clone();
+        let mut dx = vec![Vec3::new(0.0, -0.02, 0.0); x.len()];
+        let stats = apply_body_wins_and_cloth_dat(&cloth, &body, &x, &mut dx, DatConfig::default());
+        cloth.at.iter_mut().zip(&dx).for_each(|(p, d)| *p += *d);
+
+        // Body animation is never perturbed.
+        assert_eq!(body.from, from);
+        assert_eq!(body.to, to);
+        assert!(stats.body_clamped + stats.body_pushed > 0);
+        assert_eq!(cloth.crossings(), 0);
+        // No cloth vertex ends inside the sphere's final surface.
+        let min_r = cloth
+            .at
+            .iter()
+            .map(|p| p.distance(to_center))
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            min_r >= radius - 0.005,
+            "cloth penetrated rising ball: min_r={min_r:.4} < radius={radius:.4}"
+        );
+    }
+
+    #[test]
+    fn cloth_cloth_dat_prevents_sheet_crossing() {
+        let g1 = flat_horizontal_sheet(0.16, 0.16, 0.08, 0.004);
+        let g2 = flat_horizontal_sheet(0.16, 0.16, 0.08, -0.004);
+        let mut cloth = Cloth::new();
+        cloth.wear(&g1, &Fabric::SATIN);
+        let second = cloth.wear(&g2, &Fabric::SATIN);
+        let x = cloth.at.clone();
+        let mut dx: Vec<Vec3> = (0..x.len())
+            .map(|i| {
+                if i < second {
+                    Vec3::new(0.0, -0.05, 0.0)
+                } else {
+                    Vec3::new(0.0, 0.05, 0.0)
+                }
+            })
+            .collect();
+
+        let (clamped, min_frac) = truncate_cloth_cloth_dat(&cloth, &x, &mut dx, DatConfig::default());
+        assert!(clamped > 0 && min_frac < 0.2, "clamped={clamped} min_frac={min_frac}");
+        cloth.at.iter_mut().zip(&dx).for_each(|(p, d)| *p += *d);
+        assert_eq!(cloth.crossings(), 0);
+        let top_min_y = cloth.at[..second].iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        let bot_max_y = cloth.at[second..].iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+        assert!(top_min_y > bot_max_y, "sheets crossed: top_min_y={top_min_y} <= bot_max_y={bot_max_y}");
+    }
+
+    #[test]
+    fn square_on_ball_energy_drops_with_zero_crossings() {
+        let g = flat_horizontal_sheet(0.24, 0.24, 0.06, 0.078);
+        let mut cloth = Cloth::new();
+        cloth.wear(&g, &Fabric::JERSEY);
+        let radius = 0.07f32;
+        let center = Vec3::new(0.0, 0.0, 0.0);
+        let (verts, tris) = uv_sphere(center, radius, 12, 20);
+        let body = Body { from: verts.clone(), to: verts.clone(), tris };
+
+        let mut total_contact = 0usize;
+        let mut first_e = 0.0;
+        let mut last_e = 0.0;
+        for step in 0..8 {
+            let rep = nedo_step_descent(&mut cloth, &body, 1.0 / 60.0, 12, DatConfig::default());
+            if step == 0 {
+                first_e = rep.initial_energy;
+            }
+            last_e = rep.final_energy;
+            total_contact += rep.body_clamped + rep.body_pushed;
+            assert!(
+                rep.final_energy < rep.initial_energy,
+                "step {step} expected energy drop: {} -> {}",
+                rep.initial_energy,
+                rep.final_energy
+            );
+            assert_eq!(cloth.crossings(), 0, "step {step}");
+        }
+        let min_r = cloth
+            .at
+            .iter()
+            .map(|p| p.distance(center))
+            .fold(f32::INFINITY, f32::min);
+        eprintln!(
+            "square_on_ball (8 frames): step0 E={first_e:.6e}, last E={last_e:.6e}, contacts={total_contact}, min_r={min_r:.4} (R={radius:.4}), crossings={}",
+            cloth.crossings(),
+        );
+        assert!(total_contact > 0, "expected cloth to contact the ball across 8 frames");
+        assert_eq!(cloth.crossings(), 0);
+        assert_eq!(body.to, verts);
+        assert!(cloth.at.iter().all(|p| p.is_finite() && p.distance(center) >= radius - 0.002));
+    }
+
+    #[test]
+    fn nedo_step_closed_loop_with_network_and_whole_transport() {
+        let g1 = flat_horizontal_sheet(0.18, 0.18, 0.06, 0.12);
+        let g2 = flat_horizontal_sheet(0.12, 0.12, 0.06, 0.20);
+        let mut cloth = Cloth::new();
+        cloth.wear(&g1, &Fabric::JERSEY);
+        cloth.wear(&g2, &Fabric::LINEN);
+        let (from, tris) = uv_sphere(Vec3::new(0.0, 0.0, 0.0), 0.06, 10, 16);
+        let turn = bevy_math::Quat::from_rotation_y(0.08);
+        let shift = Vec3::new(0.02, 0.01, -0.01);
+        let to: Vec<Vec3> = from.iter().map(|&p| turn * p + shift).collect();
+        let body = Body { from: from.clone(), to: to.clone(), tris };
+
+        let mut net = NedoNet::new_deterministic(7);
+        let mut weights = net.as_flat_weights().to_vec();
+        weights[OFFSETS.dir1_b + 1] = -0.2;
+        net = NedoNet::from_flat_weights(weights).unwrap();
+        let graph = MeshGraph::from_cloth(&cloth);
+        let mut history = NedoHistory::zeros(cloth.at.len(), graph.num_components(), DEFAULT_INITIAL_SCALE);
+
+        let x0_mean: Vec3 = cloth.at.iter().sum::<Vec3>() / cloth.at.len() as f32;
+        let rep = nedo_step(&mut cloth, &body, 1.0 / 300.0, 4, &net, &mut history, DatConfig::default());
+        let x1_mean: Vec3 = cloth.at.iter().sum::<Vec3>() / cloth.at.len() as f32;
+
+        assert!(rep.initial_energy.is_finite() && rep.final_energy.is_finite());
+        assert!(cloth.at.iter().all(|p| p.is_finite()));
+        assert!(cloth.speed.iter().all(|v| v.is_finite()));
+        assert_eq!(cloth.crossings(), 0);
+        assert_eq!(body.from, from);
+        assert_eq!(body.to, to);
+        // Rigid transport moved the garments along with the body.
+        assert!((x1_mean - x0_mean).dot(shift) > 0.0);
+    }
+
+    #[test]
+    fn update_hinge_creases_persists_sharp_linen_bend() {
+        let g = sheet(0.18, 0.18, 0.03);
+        let mut cloth = Cloth::new();
+        cloth.wear(&g, &Fabric::LINEN);
+        assert!(!cloth.hinge_elements().is_empty());
+        assert!(cloth.hinge_elements().iter().all(|h| h.set == 0.0));
+        // Fold all vertices on the upper half sharply along +Z by 90° to exceed linen's crease threshold.
+        let mut x = cloth.at.clone();
+        for p in &mut x {
+            if p.y > 0.09 {
+                let dy = p.y - 0.09;
+                p.y = 0.09;
+                p.z += dy;
+            }
+        }
+        update_hinge_creases(&mut cloth, &x, 1.0 / 60.0);
+        assert!(
+            cloth.hinge_elements().iter().any(|h| h.set.abs() > 1.0e-5),
+            "expected linen hinge to record non-zero plastic crease"
+        );
     }
 }

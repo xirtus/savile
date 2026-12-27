@@ -820,6 +820,10 @@ impl Cloth {
         &self.hinges
     }
 
+    pub(crate) fn hinge_elements_mut(&mut self) -> &mut [Hinge] {
+        &mut self.hinges
+    }
+
     pub(crate) fn edge_list(&self) -> &[[u32; 2]] {
         &self.edges
     }
@@ -896,7 +900,7 @@ impl Cloth {
 /// How a wearer goes as a whole in one small step: along, and round the
 /// upright; round every axis when somebody goes head over heels. Without the turn, layers that touch in the crook of an arm would
 /// be left behind by somebody who spins, and the sleeve would come off.
-struct Whole {
+pub(crate) struct Whole {
     middle: [Vec3; 2],
     along: Vec3,
     /// Sine and cosine less one of the turn.
@@ -924,7 +928,7 @@ fn turned(body: &Body, middle: [Vec3; 2]) -> Vec3 {
 }
 
 impl Whole {
-    fn new(body: &Body, steps: usize) -> Self {
+    pub(crate) fn new(body: &Body, steps: usize) -> Self {
         let mean = |p: &[Vec3]| p.iter().sum::<Vec3>() / p.len().max(1) as f32;
         let middle = [mean(&body.from), mean(&body.to)];
         let (mut across, mut same) = (0.0, 0.0);
@@ -943,7 +947,7 @@ impl Whole {
 
     /// Where a point that goes with them gets to from `p`, `s` of the way
     /// through the step.
-    fn way(&self, p: Vec3, s: f32) -> Vec3 {
+    pub(crate) fn way(&self, p: Vec3, s: f32) -> Vec3 {
         let r = p - self.middle[0].lerp(self.middle[1], s);
         if let Some(q) = self.over {
             return self.along + q * r - r;
