@@ -935,6 +935,15 @@ def normalize_energy_loss(e_next: float, e0: float, mode: str) -> float:
     raise ValueError(f"unknown loss_mode: {mode!r} (expected 'normalized' or 'raw')")
 
 
+def ensure_finite_scalar(value: float, label: str) -> None:
+    """Fails fast on NaN/Inf before Adam updates corrupt exported NEDO0001 weights."""
+    if not math.isfinite(value):
+        raise RuntimeError(
+            f"non-finite {label}: {value} (aborting before optimizer step; "
+            "omit --carry-log-scale or lower --lr if log_scale overflowed)"
+        )
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Savile NedoNet codec, parity checker, and trainer")
     parser.add_argument("--verify-parity", metavar="FIXTURE", help="Verify NEDO0001 codec + NFIX0001 parity")
@@ -950,7 +959,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--rounds", type=int, default=8)
     parser.add_argument("--rollout-frames", type=int, default=1, help="Sequential frames unrolled per step (detached between frames)")
-    parser.add_argument("--carry-log-scale", action="store_true", help="Carry per-component log_scale across rollout frames (default: reset per frame)")
+    parser.add_argument("--carry-log-scale", action="store_true", help="Carry per-component log_scale across rollout frames (default: reset; unbounded log_scale can overflow float32)")
     parser.add_argument("--loss-mode", default="normalized", choices=["normalized", "raw"], help="Per-garment loss scaling (default: normalized E_r/E0)")
     parser.add_argument("--lr-schedule", default="cosine", choices=["cosine", "constant"], help="Learning-rate schedule (default: cosine)")
     parser.add_argument("--dt", type=float, default=1.0 / 60.0)
@@ -984,6 +993,14 @@ def verify_trainer_config_selftest() -> None:
     assert not defaults.carry_log_scale
     roll = parser.parse_args(["--rollout-frames", "6", "--loss-mode", "raw", "--carry-log-scale"])
     assert roll.rollout_frames == 6 and roll.loss_mode == "raw" and roll.carry_log_scale
+    ensure_finite_scalar(0.5, "selftest")
+    for bad_v in (float("nan"), float("inf"), float("-inf")):
+        try:
+            ensure_finite_scalar(bad_v, "selftest")
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(f"expected RuntimeError for non-finite {bad_v}")
     print("trainer config selftest OK (loss_mode=normalized, lr_schedule=cosine, rollout_frames=1..N)")
 
 
@@ -1113,6 +1130,7 @@ def train_self_supervised(args: argparse.Namespace) -> None:
                         sample["hinge_n0"],
                     )
                 )
+            ensure_finite_scalar(e0, f"step {step} [{sample['name']}] frame {frame} e0")
             e0_denom = max(e0, 1.0e-12)
             x_frame = x_start
             frame_loss = torch.zeros((), dtype=torch.float32, device=device)
@@ -1171,6 +1189,7 @@ def train_self_supervised(args: argparse.Namespace) -> None:
                     sample["hinge_n0"],
                 )
                 e_next_val = float(e_next.detach())
+                ensure_finite_scalar(e_next_val, f"step {step} [{sample['name']}] frame {frame} e_next")
                 scaled_e = (e_next / e0_denom) if args.loss_mode == "normalized" else e_next
                 frame_loss = frame_loss + scaled_e
 
@@ -1181,6 +1200,7 @@ def train_self_supervised(args: argparse.Namespace) -> None:
             last_ef = e_next_val
 
         loss = total_loss / args.rollout_frames
+        ensure_finite_scalar(float(loss.detach()), f"step {step} [{sample['name']}] loss")
         loss.backward()
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
         optimizer.step()
