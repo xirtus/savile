@@ -587,6 +587,34 @@ fn swept_bounds(pts: &[Vec3], disp: &[Vec3], pad: f32) -> (Vec3, Vec3) {
     (lo - pad, hi + pad)
 }
 
+/// Prebuilt BVH trees for a kinematic [`Body`] step (`from -> to`).
+struct BodyTrees {
+    swept: Tree,
+    end: Tree,
+}
+
+impl BodyTrees {
+    fn build(body: &Body) -> Option<Self> {
+        if body.tris.is_empty() || body.from.is_empty() || body.from.len() != body.to.len() {
+            return None;
+        }
+        let swept = Tree::new(body.tris.len(), |t| {
+            let ids = body.tris[t as usize];
+            let p0 = ids.map(|i| body.from[i as usize]);
+            let d = ids.map(|i| body.to[i as usize] - body.from[i as usize]);
+            swept_bounds(&p0, &d, 0.0)
+        });
+        let end = Tree::new(body.tris.len(), |t| {
+            let ids = body.tris[t as usize];
+            let p1 = ids.map(|i| body.to[i as usize]);
+            let lo = p1[0].min(p1[1]).min(p1[2]);
+            let hi = p1[0].max(p1[1]).max(p1[2]);
+            (lo, hi)
+        });
+        Some(Self { swept, end })
+    }
+}
+
 /// Asymmetric **body-wins** Divide-and-Truncate (DAT):
 /// 1. Body motion `body.from -> body.to` is strictly kinematic and **never** modified.
 /// 2. Cloth moves passing through a moving body triangle are truncated by swept CCD TOI,
@@ -596,6 +624,18 @@ fn swept_bounds(pts: &[Vec3], disp: &[Vec3], pad: f32) -> (Vec3, Vec3) {
 pub fn apply_body_wins_and_cloth_dat(
     cloth: &Cloth,
     body: &Body,
+    x: &[Vec3],
+    dx: &mut [Vec3],
+    cfg: DatConfig,
+) -> DatStats {
+    let trees = BodyTrees::build(body);
+    apply_body_wins_and_cloth_dat_with_trees(cloth, body, trees.as_ref(), x, dx, cfg)
+}
+
+fn apply_body_wins_and_cloth_dat_with_trees(
+    cloth: &Cloth,
+    body: &Body,
+    trees: Option<&BodyTrees>,
     x: &[Vec3],
     dx: &mut [Vec3],
     cfg: DatConfig,
@@ -611,20 +651,9 @@ pub fn apply_body_wins_and_cloth_dat(
     let gamma = cfg.gamma.clamp(0.05, 1.0);
 
     // Phase 1: Kinematic body-wins swept CCD + overtaken-vertex surface push-out.
-    if !body.tris.is_empty() && !body.from.is_empty() && body.from.len() == body.to.len() {
-        let body_tree = Tree::new(body.tris.len(), |t| {
-            let ids = body.tris[t as usize];
-            let p0 = ids.map(|i| body.from[i as usize]);
-            let d = ids.map(|i| body.to[i as usize] - body.from[i as usize]);
-            swept_bounds(&p0, &d, 0.0)
-        });
-        let end_tree = Tree::new(body.tris.len(), |t| {
-            let ids = body.tris[t as usize];
-            let p1 = ids.map(|i| body.to[i as usize]);
-            let lo = p1[0].min(p1[1]).min(p1[2]);
-            let hi = p1[0].max(p1[1]).max(p1[2]);
-            (lo, hi)
-        });
+    if let Some(body_trees) = trees {
+        let body_tree = &body_trees.swept;
+        let end_tree = &body_trees.end;
 
         for i in 0..n {
             if cloth.light[i] <= 0.0 {
@@ -675,12 +704,12 @@ pub fn apply_body_wins_and_cloth_dat(
                 let n_from = (p_from_q[1] - p_from_q[0]).cross(p_from_q[2] - p_from_q[0]).normalize_or_zero();
                 if n_to != Vec3::ZERO {
                     let signed_from = (p0 - p_from_q[0]).dot(n_from);
-                    let signed_to = (cand - q[0]).dot(n_to);
+                    let signed_to = diff.dot(n_to);
                     // Detect either crossing from outside -> inside OR resting closer than clearance.
                     if (signed_from >= -0.005 || signed_to >= -0.01) && signed_to < min_dist as f32 {
                         let d_f = f64::from(dist);
                         if closest_tri.is_none_or(|c| d_f < c.3) {
-                            closest_tri = Some((t, q[0] + (cand - q[0]) - diff, n_to, d_f));
+                            closest_tri = Some((t, cand - diff, n_to, d_f));
                         }
                     }
                 }
@@ -834,6 +863,7 @@ pub fn nedo_step(
     let y_pred = predicted_positions(cloth, dt);
     let frozen_normals = hinge_normals(cloth, &x_start);
     let graph = MeshGraph::from_cloth(cloth);
+    let body_trees = BodyTrees::build(body);
     let pinned: Vec<bool> = cloth.light.iter().map(|&l| l <= 0.0).collect();
 
     let mut x_cur = x_start.clone();
@@ -849,7 +879,7 @@ pub fn nedo_step(
         let mut dx_rigid: Vec<Vec3> = (0..n)
             .map(|i| if pinned[i] { Vec3::ZERO } else { whole.way(x_cur[i], 0.0) })
             .collect();
-        let st = apply_body_wins_and_cloth_dat(cloth, body, &x_cur, &mut dx_rigid, cfg);
+        let st = apply_body_wins_and_cloth_dat_with_trees(cloth, body, body_trees.as_ref(), &x_cur, &mut dx_rigid, cfg);
         for i in 0..n {
             x_cur[i] += dx_rigid[i];
         }
@@ -872,7 +902,7 @@ pub fn nedo_step(
                 dx[i] = Vec3::ZERO;
             }
         }
-        let st = apply_body_wins_and_cloth_dat(cloth, body, &x_cur, &mut dx, cfg);
+        let st = apply_body_wins_and_cloth_dat_with_trees(cloth, body, body_trees.as_ref(), &x_cur, &mut dx, cfg);
         for i in 0..n {
             x_cur[i] += dx[i];
         }
@@ -910,6 +940,7 @@ pub fn nedo_step_descent(
     let x_start = cloth.at.clone();
     let y_pred = predicted_positions(cloth, dt);
     let frozen_normals = hinge_normals(cloth, &x_start);
+    let body_trees = BodyTrees::build(body);
     let pinned: Vec<bool> = cloth.light.iter().map(|&l| l <= 0.0).collect();
 
     let mut x_cur = x_start.clone();
@@ -924,7 +955,7 @@ pub fn nedo_step_descent(
         let mut dx_rigid: Vec<Vec3> = (0..n)
             .map(|i| if pinned[i] { Vec3::ZERO } else { whole.way(x_cur[i], 0.0) })
             .collect();
-        let st = apply_body_wins_and_cloth_dat(cloth, body, &x_cur, &mut dx_rigid, cfg);
+        let st = apply_body_wins_and_cloth_dat_with_trees(cloth, body, body_trees.as_ref(), &x_cur, &mut dx_rigid, cfg);
         for i in 0..n {
             x_cur[i] += dx_rigid[i];
         }
@@ -961,7 +992,7 @@ pub fn nedo_step_descent(
                     }
                 })
                 .collect();
-            let st = apply_body_wins_and_cloth_dat(cloth, body, &x_cur, &mut dx, cfg);
+            let st = apply_body_wins_and_cloth_dat_with_trees(cloth, body, body_trees.as_ref(), &x_cur, &mut dx, cfg);
             for i in 0..n {
                 cand[i] = x_cur[i] + dx[i];
             }
@@ -1990,6 +2021,155 @@ mod tests {
         assert!(
             cloth.hinge_elements().iter().any(|h| h.set.abs() > 1.0e-5),
             "expected linen hinge to record non-zero plastic crease"
+        );
+    }
+
+    /// Triangulated watertight mannequin matching `Measures::mannequin()` tube geometry
+    /// with outward normals (half ring/segment resolution for fast CI runtime).
+    fn mannequin_body() -> (crate::Measures, Body) {
+        let measures = crate::Measures::mannequin();
+        let mut verts = Vec::new();
+        let mut tris = Vec::new();
+        const SEGS: usize = 20;
+
+        let mut add_tube = |rings: usize, sample: &dyn Fn(usize) -> (Vec3, bevy_math::Vec2, Vec3)| {
+            let base = verts.len() as u32;
+            let mut centers = Vec::with_capacity(rings);
+            for r in 0..rings {
+                let (c, rad, way) = sample(r);
+                centers.push(c);
+                let a = way.cross(Vec3::Z).normalize_or(Vec3::X);
+                for k in 0..SEGS {
+                    let (s, o) = (k as f32 / SEGS as f32 * std::f32::consts::TAU).sin_cos();
+                    verts.push(c + a * (rad.x * o) + Vec3::Z * (rad.y * s));
+                }
+            }
+            for r in 0..rings - 1 {
+                let r0 = base + (r * SEGS) as u32;
+                let r1 = r0 + SEGS as u32;
+                for k in 0..SEGS {
+                    let kn = (k + 1) % SEGS;
+                    let (a, b, c, d) = (r0 + k as u32, r0 + kn as u32, r1 + k as u32, r1 + kn as u32);
+                    // Outward winding: (c - a) x (b - a) ~ way x (way x a) = outward radial.
+                    tris.push([a, c, b]);
+                    tris.push([b, c, d]);
+                }
+            }
+            let bot_c = verts.len() as u32;
+            verts.push(centers[0]);
+            let top_c = verts.len() as u32;
+            verts.push(centers[rings - 1]);
+            let top_row = base + ((rings - 1) * SEGS) as u32;
+            for k in 0..SEGS {
+                let kn = (k + 1) % SEGS;
+                tris.push([bot_c, base + k as u32, base + kn as u32]);
+                tris.push([top_c, top_row + kn as u32, top_row + k as u32]);
+            }
+        };
+
+        // Torso (exact radii formula from `Measures::mannequin()`).
+        add_tube(20, &|k| {
+            let y = 0.84 + k as f32 * (79.0 * 0.0085 / 19.0);
+            let waist = (-((y - 1.10) / 0.10f32).powi(2)).exp();
+            let neck = ((y - 1.42) / 0.06).clamp(0.0, 1.0);
+            (
+                Vec3::Y * y,
+                bevy_math::Vec2::new(0.165 - 0.030 * waist - 0.105 * neck, 0.115 - 0.02 * waist - 0.05 * neck),
+                Vec3::Y,
+            )
+        });
+        // Legs and arms.
+        for side in [-1.0f32, 1.0f32] {
+            add_tube(20, &|k| {
+                let y = 0.06 + k as f32 * (99.0 * 0.0079 / 19.0);
+                (Vec3::new(side * 0.095, y, 0.0), bevy_math::Vec2::splat(0.045 + 0.035 * y / 0.84), Vec3::Y)
+            });
+            add_tube(15, &|k| {
+                let t = k as f32 / 14.0;
+                (
+                    Vec3::new(side * (0.17 + 0.50 * t), 1.40 - 0.30 * t, 0.0),
+                    bevy_math::Vec2::splat(0.050 - 0.022 * t),
+                    Vec3::new(side * 0.5, -0.3, 0.0),
+                )
+            });
+        }
+
+        let body = Body { from: verts.clone(), to: verts, tris };
+        (measures, body)
+    }
+
+    #[test]
+    fn standing_tshirt_nedo_drapes_with_zero_crossings_and_body_wins() {
+        let (measures, body) = mannequin_body();
+        let body_orig = body.from.clone();
+        let design = crate::Design { edge: 0.04, ..crate::Design::default() };
+        let sewn = design.cut(&measures);
+        let mut cloth = Cloth::new();
+        cloth.wear(&sewn, &Fabric::JERSEY);
+        let n_verts = cloth.at.len();
+        let n_tris = cloth.tris.len();
+        assert!(n_verts > 100 && n_tris > 150, "unexpected t-shirt mesh: {n_verts}v {n_tris}t");
+        assert_eq!(cloth.crossings(), 0, "initial sewn t-shirt should have zero crossings");
+
+        let dt = 1.0 / 60.0;
+        let cfg = DatConfig::default();
+        let mut first_e = 0.0;
+        let mut last_e = 0.0;
+        let mut total_contacts = 0usize;
+        let frames = 6usize;
+
+        for step in 0..frames {
+            let rep = nedo_step_descent(&mut cloth, &body, dt, 8, cfg);
+            if step == 0 {
+                first_e = rep.initial_energy;
+            }
+            last_e = rep.final_energy;
+            total_contacts += rep.body_clamped + rep.body_pushed;
+            assert!(
+                rep.initial_energy.is_finite() && rep.final_energy.is_finite(),
+                "step {step} non-finite energy: {} -> {}",
+                rep.initial_energy,
+                rep.final_energy
+            );
+            assert!(
+                rep.final_energy < rep.initial_energy,
+                "step {step} expected energy drop: {} -> {}",
+                rep.initial_energy,
+                rep.final_energy
+            );
+            assert_eq!(cloth.crossings(), 0, "step {step} crossings");
+            assert_eq!(body.from, body_orig, "step {step} body.from mutated");
+            assert_eq!(body.to, body_orig, "step {step} body.to mutated");
+            assert!(cloth.at.iter().all(|p| p.is_finite()), "step {step} non-finite vertex");
+        }
+
+        // Also run one closed-loop NedoNet forward step on the draped garment.
+        let graph = MeshGraph::from_cloth(&cloth);
+        let mut history = NedoHistory::zeros(n_verts, graph.num_components(), DEFAULT_INITIAL_SCALE);
+        let mut net = NedoNet::new_deterministic(1070);
+        let mut weights = net.as_flat_weights().to_vec();
+        weights[OFFSETS.dir1_b + 1] = -0.1;
+        net = NedoNet::from_flat_weights(weights).unwrap();
+        let net_rep = nedo_step(&mut cloth, &body, dt, 2, &net, &mut history, cfg);
+        assert!(net_rep.initial_energy.is_finite() && net_rep.final_energy.is_finite());
+        assert_eq!(cloth.crossings(), 0, "post-NedoNet crossings");
+        assert_eq!(body.from, body_orig);
+        assert_eq!(body.to, body_orig);
+        assert!(cloth.at.iter().all(|p| p.is_finite()));
+        assert!(cloth.speed.iter().all(|v| v.is_finite()));
+
+        let (min_y, max_y, max_xz) = cloth.at.iter().fold(
+            (f32::INFINITY, f32::NEG_INFINITY, 0.0f32),
+            |(lo, hi, rxz), p| (lo.min(p.y), hi.max(p.y), rxz.max(p.x.hypot(p.z))),
+        );
+        eprintln!(
+            "standing_tshirt: verts={n_verts} tris={n_tris} body_tris={} frames={frames} E0={first_e:.6e} Eend={last_e:.6e} contacts={total_contacts} y=[{min_y:.3},{max_y:.3}] max_xz={max_xz:.3} crossings={}",
+            body.tris.len(),
+            cloth.crossings(),
+        );
+        assert!(
+            min_y > 0.70 && max_y < 1.80 && max_xz < 0.90,
+            "t-shirt exploded or fell off: y=[{min_y:.3},{max_y:.3}] max_xz={max_xz:.3}"
         );
     }
 }
