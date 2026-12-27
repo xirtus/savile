@@ -183,6 +183,7 @@ Corrected from the advice this began with: our clothes are flat panels already; 
 Measured on a bought pattern of a man's fitted dress shirt and the man it was drawn for (the numbers only; the files are not here):
 
 - Waist 14 to 16 % wider than the body, seat 11 %, chest about 4 % at the fullest place.
+- 5 % at our shirt's seat instead of 1 % does not take away the fold above the belt behind, and doubles the crossings (three runs). The fold is length: the back is longer than the hollow it lies in once the tail is tucked in.
 - Two darts in the back, each 2 cm deep and 34 cm long, about 14 cm out from the middle.
 - Yoke across the back, its seam about 8 cm under the neck.
 - The hem is about 8 cm higher at the sides than in front and behind.
