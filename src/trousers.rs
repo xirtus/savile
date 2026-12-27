@@ -94,7 +94,7 @@ impl Trousers {
         let draw = |n: usize, low: f32| {
             let front = n == 0;
             // the middle leans in towards the waist
-            let lean = if front { 0.008 } else { 0.034 };
+            let lean = if front { 0.008 } else { 0.034 } * ((band - seat) / 0.20).min(1.0);
             let middle = |y: f32| lean * ((y - seat) / (band - seat).max(0.01)).max(0.0);
             // the leg hangs straight down from the middle of the thigh
             let centre = (hips[n] - reach[n]) / 2.0;
@@ -139,19 +139,23 @@ impl Trousers {
             };
             // so high in the middle that it goes round the body
             let need = crotch[n] * (1.0 + self.rise);
-            // a low waist must not dip behind, or it slides down when one bends
-            let (mut lo, mut hi) = (if n == 1 { 0.022 } else { -0.05 }, 0.08);
+            // a low waist must not dip behind, or it slides down when one bends, nor climb in front
+            let (mut lo, mut hi) = if n == 1 { (0.022, 0.08) } else { (-0.05, 0.004) };
             for _ in 0..24 {
                 let mid = (lo + hi) * 0.5;
                 if long(&hook(mid)) < need { lo = mid } else { hi = mid }
             }
             let rise = hook(lo);
             let top = rise[rise.len() - 1];
+            // the waist leaves the middle square to the seam, so that it runs straight on over it
+            let up = (top - turn).normalize_or(Vec2::Y);
+            let far = side[0].distance(top) * 0.40;
+            let waist = bow(top, top + Vec2::new(up.y, -up.x) * far, side[0].lerp(top, 0.25), side[0]);
             Piece {
                 name: if n == 0 { "front" } else { "back" },
                 edges: vec![
                     (Edge::Rise, rise),
-                    (Edge::Waist, vec![top, side[0]]),
+                    (Edge::Waist, waist),
                     (Edge::Side, side.clone()),
                     (Edge::Hem, vec![side[side.len() - 1], inner[0]]),
                     (Edge::Inseam, inner),
