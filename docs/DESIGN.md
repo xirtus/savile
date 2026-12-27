@@ -188,9 +188,15 @@ Measured on a bought pattern of a man's fitted dress shirt and the man it was dr
 - Sleeve 39 cm round the upper arm, 27.5 cm above the cuff, pleated into a cuff of 25.5 cm that is 6 cm deep.
 - Collar 46 cm long and 4 cm wide on a stand of 42 cm.
 
-`Block::SHIRT` follows these. `Block::BLOUSE` is a guess from it: closer at the waist, darts in front as well.
+`Block::SHIRT` keeps its shape but is cut closer: worn on a person who stands, the bought one still hangs straight
+from the chest. Ours is a hand's breadth narrower at the waist and has deeper darts, by eye. `Block::BLOUSE` is a guess from it: closer at the waist, darts in front as well.
 A dart is not cut into the sheet: the cloth beside it is taken in, which gives the same shape.
 
 ## Trousers for men
 
 `Trousers::STRAIGHT`, `SLIM` and `LOOSE` are guesses by eye from photographs, made of the same four pieces.
+
+What makers of real jeans say about a size 32 ([ETQ](https://www.etq-amsterdam.com/pages/size-guide-jd-01-essence),
+[Yes Friends](https://yesfriends.co/pages/mens-slim-jeans), [Citizens of Humanity](https://citizensofhumanity.com/pages/mens-denim-guide-1)),
+all the way round and in cm: front rise 26 to 30, back rise 38 to 39 with the waistband, thigh 60 to 63, knee 41 to 45,
+hem 34 to 42. `SLIM` tapers from the knee to such a hem; `flare` below 0 says by how much, and `Trousers::FOLLOWS` goes with the calf.
