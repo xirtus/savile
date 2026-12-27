@@ -152,6 +152,45 @@ struct Touch {
     rub: f32,
 }
 
+/// Lightweight fingerprint for reusing the cached body BVH across frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BodyKey {
+    tris: usize,
+    verts: usize,
+    sample: [Option<[u32; 3]>; 3],
+}
+
+impl BodyKey {
+    fn of(body: &Body) -> Self {
+        let n = body.tris.len();
+        Self {
+            tris: n,
+            verts: body.from.len(),
+            sample: [
+                body.tris.first().copied(),
+                body.tris.get(n / 2).copied(),
+                body.tris.last().copied(),
+            ],
+        }
+    }
+}
+
+/// Reusable per-substep buffers so [`Cloth::step`] avoids steady-state heap allocations.
+#[derive(Clone, Debug, Default)]
+struct Scratch {
+    was: Vec<Vec3>,
+    near: Vec<Touch>,
+    skin: Vec<Option<u32>>,
+    push: Vec<f32>,
+    found: Vec<(Option<u32>, Vec3, f32)>,
+    held_l: Vec<[f32; 3]>,
+    stuck: Vec<bool>,
+    was_stuck: Vec<bool>,
+    all: Vec<Vec3>,
+    go: Vec<Vec3>,
+    part: Vec<f32>,
+}
+
 /// Cloth being worn: one or more garments that also keep out of each other.
 #[derive(Clone, Debug, Default)]
 pub struct Cloth {
@@ -184,6 +223,9 @@ pub struct Cloth {
     faces_near: Vec<[u32; 2]>,
     sides_near: Vec<[u32; 2]>,
     seen: Vec<Vec3>,
+    body_tree: Tree,
+    body_key: BodyKey,
+    scratch: Scratch,
 }
 
 /// How far each point looks round, in edges.
@@ -206,33 +248,42 @@ pub fn use_threads(most: usize) {
     THREADS.store(most, Ordering::Relaxed);
 }
 
-/// Runs `f` on parts of `n` items at once and joins what they return.
-fn split<T: Send>(n: usize, f: impl Fn(std::ops::Range<usize>, &mut Vec<T>) + Sync) -> Vec<Vec<T>> {
-    let threads = match THREADS.load(Ordering::Relaxed) {
+fn thread_count() -> usize {
+    match THREADS.load(Ordering::Relaxed) {
         0 => std::thread::available_parallelism().map_or(4, usize::from).min(16),
         most => most,
-    };
+    }
+}
+
+/// Runs `f` on parts of `n` items at once and appends their outputs to `out` in index order.
+fn split_into<T: Send>(n: usize, out: &mut Vec<T>, f: impl Fn(std::ops::Range<usize>, &mut Vec<T>) + Sync) {
+    let threads = thread_count();
+    if n < 4096 || threads < 2 {
+        f(0..n, out);
+        return;
+    }
+    let part = n.div_ceil(threads);
+    let range = |k: usize| (k * part).min(n)..((k + 1) * part).min(n);
     let work = |r: std::ops::Range<usize>| {
         let mut v = Vec::new();
         f(r, &mut v);
         v
     };
-    if n < 4096 || threads < 2 {
-        return vec![work(0..n)];
-    }
-    let part = n.div_ceil(threads);
-    let range = |k: usize| (k * part).min(n)..((k + 1) * part).min(n);
     let (work, range) = (&work, &range);
+    let first_range = range(0);
     std::thread::scope(|s| {
         // No thread to be had, as in a program that is closing: then this one does that part too.
-        let jobs: Vec<_> = (1..threads).map(|k| std::thread::Builder::new().spawn_scoped(s, move || work(range(k))).map_err(|_| k)).collect();
-        let first = work(range(0));
-        let rest = jobs.into_iter().map(|j| match j {
-            Ok(j) => j.join().expect("cloth thread"),
-            Err(k) => work(range(k)),
-        });
-        std::iter::once(first).chain(rest).collect()
-    })
+        let jobs: Vec<_> = (1..threads)
+            .map(|k| std::thread::Builder::new().spawn_scoped(s, move || work(range(k))).map_err(|_| k))
+            .collect();
+        f(first_range, out);
+        for j in jobs {
+            match j {
+                Ok(j) => out.extend(j.join().expect("cloth thread")),
+                Err(k) => f(range(k), out),
+            }
+        }
+    });
 }
 
 /// Sharp ridges between shallow dents, about -1 to 1, in metres of flat cloth.
@@ -395,24 +446,33 @@ impl Cloth {
     /// What is held to the body and yet hangs far off it is caught behind other cloth, for instance
     /// after a deep bend, and would stay so for good. It may go through to where it belongs, and
     /// the cloth next to it too.
-    fn free_what_is_stuck(&self, near: &mut Vec<Touch>, place: impl Fn(u32) -> Vec3, tris: &[[u32; 3]]) {
+    fn free_what_is_stuck(&self, scratch: &mut Scratch, place: impl Fn(u32) -> Vec3, tris: &[[u32; 3]]) {
+        if self.held.is_empty() {
+            return;
+        }
         const FAR: f32 = 0.020;
-        let mut stuck = vec![false; self.at.len()];
+        scratch.stuck.clear();
+        scratch.stuck.resize(self.at.len(), false);
+        let mut any = false;
         for (i, t, w, off) in &self.held {
             let q = tris[*t as usize].map(&place);
             let out = (q[1] - q[0]).cross(q[2] - q[0]).normalize_or(Vec3::Y);
-            stuck[*i as usize] |= self.at[*i as usize].distance(blend(q, *w) + out * *off) > FAR;
+            if self.at[*i as usize].distance(blend(q, *w) + out * *off) > FAR {
+                scratch.stuck[*i as usize] = true;
+                any = true;
+            }
         }
-        if !stuck.contains(&true) {
+        if !any {
             return;
         }
         for _ in 0..2 {
-            let was = stuck.clone();
-            for t in self.tris.iter().filter(|t| t.iter().any(|i| was[*i as usize])) {
-                t.iter().for_each(|i| stuck[*i as usize] = true);
+            scratch.was_stuck.clear();
+            scratch.was_stuck.extend_from_slice(&scratch.stuck);
+            for t in self.tris.iter().filter(|t| t.iter().any(|i| scratch.was_stuck[*i as usize])) {
+                t.iter().for_each(|i| scratch.stuck[*i as usize] = true);
             }
         }
-        near.retain(|t| !t.ids.iter().any(|i| stuck[*i as usize]));
+        scratch.near.retain(|t| !t.ids.iter().any(|i| scratch.stuck[*i as usize]));
     }
 
     pub fn let_go(&mut self) {
@@ -431,21 +491,40 @@ impl Cloth {
         let most = body.from.iter().zip(&body.to).map(|(a, b)| (*b - *a - goes).length_squared()).fold(0.0, f32::max).sqrt();
         let steps = steps.max((most / (0.25 * SEE * self.span).max(1e-5)).ceil().min(3.0 * steps as f32) as usize);
         let h = dt / steps as f32;
-        let tree = Tree::new(body.tris.len(), |t| {
-            let t = body.tris[t as usize];
-            let (a, b) = (bounds(&t.map(|i| body.from[i as usize]), 0.0), bounds(&t.map(|i| body.to[i as usize]), 0.0));
-            (a.0.min(b.0), a.1.max(b.1))
-        });
+        let mut body_tree = std::mem::take(&mut self.body_tree);
+        let has_body = !body.tris.is_empty();
+        if has_body {
+            let swept = |t: u32| {
+                let [a, b, c] = body.tris[t as usize];
+                let (a0, b0, c0) = (body.from[a as usize], body.from[b as usize], body.from[c as usize]);
+                let (a1, b1, c1) = (body.to[a as usize], body.to[b as usize], body.to[c as usize]);
+                (
+                    a0.min(b0).min(c0).min(a1.min(b1).min(c1)),
+                    a0.max(b0).max(c0).max(a1.max(b1).max(c1)),
+                )
+            };
+            let key = BodyKey::of(body);
+            if body_tree.item_count() == body.tris.len() && self.body_key == key {
+                body_tree.refit(swept);
+            } else {
+                body_tree = Tree::new(body.tris.len(), swept);
+                self.body_key = key;
+            }
+        }
         let place = |i: u32, s: f32| body.from[i as usize].lerp(body.to[i as usize], s);
         let whole = Whole::new(body, steps);
+        let mut scratch = std::mem::take(&mut self.scratch);
         self.side.resize(n, Vec3::ZERO);
-        let mut skin: Vec<Option<u32>> = vec![None; n];
-        let mut push = vec![STEPS_OUT; n];
+        scratch.skin.clear();
+        scratch.skin.resize(n, None);
+        scratch.push.clear();
+        scratch.push.resize(n, STEPS_OUT);
         for k in 0..steps {
             let (s0, s1) = (k as f32 / steps as f32, (k + 1) as f32 / steps as f32);
-            let was = self.at.clone();
-            let mut near = self.look();
-            self.free_what_is_stuck(&mut near, |i| place(i, s0), &body.tris);
+            scratch.was.clear();
+            scratch.was.extend_from_slice(&self.at);
+            self.look(&mut scratch.near);
+            self.free_what_is_stuck(&mut scratch, |i| place(i, s0), &body.tris);
             let slow = (-self.drag * h).exp();
             for i in 0..n {
                 if self.light[i] > 0.0 {
@@ -453,40 +532,51 @@ impl Cloth {
                     self.at[i] += self.speed[i] * h;
                 }
             }
-            self.weave(h);
+            self.weave(h, &mut scratch.held_l);
             // Which part of the skin is under each point; asked now and then.
             // Cloth pressed into a limb must not come out on the far side, so
             // skin that faces the other way does not count.
             if k % 6 == 0 {
-                let (at, side) = (&self.at, &self.side);
-                let found = split(n, |r, out| {
-                    for i in r {
-                        let p = at[i];
-                        let far = |t: u32| {
-                            let q = body.tris[t as usize].map(|i| place(i, s1));
-                            if (q[1] - q[0]).cross(q[2] - q[0]).dot(side[i]) < 0.0 { f32::INFINITY } else { on_triangle(p, q[0], q[1], q[2]).1.length() }
-                        };
-                        let t = tree.nearest(p, 0.05, far);
-                        let lies = t.map_or(Vec3::ZERO, |t| {
-                            let q = body.tris[t as usize].map(|i| place(i, s1));
-                            let face = (q[1] - q[0]).cross(q[2] - q[0]).normalize_or_zero();
-                            // only what touches the skin has a side
-                            if (p - q[0]).dot(face) < 0.012 { face } else { Vec3::ZERO }
-                        });
-                        let faces = |t: u32| {
-                            let q = body.tris[t as usize].map(|i| place(i, s1));
-                            if (q[1] - q[0]).cross(q[2] - q[0]).normalize_or_zero().dot(lies) > -0.3 { f32::INFINITY } else { on_triangle(p, q[0], q[1], q[2]).1.length() }
-                        };
-                        let squeezed = lies != Vec3::ZERO && tree.nearest(p, SQUEEZES, faces).is_some_and(|t| faces(t) < SQUEEZES);
-                        out.push((t, lies, if squeezed { SQUEEZED_OUT } else { STEPS_OUT }));
+                if has_body {
+                    let (at, side) = (&self.at, &self.side);
+                    scratch.found.clear();
+                    split_into(n, &mut scratch.found, |r, out| {
+                        for i in r {
+                            let p = at[i];
+                            let far = |t: u32| {
+                                let q = body.tris[t as usize].map(|i| place(i, s1));
+                                if (q[1] - q[0]).cross(q[2] - q[0]).dot(side[i]) < 0.0 { f32::INFINITY } else { on_triangle(p, q[0], q[1], q[2]).1.length() }
+                            };
+                            let t = body_tree.nearest(p, 0.05, far);
+                            let lies = t.map_or(Vec3::ZERO, |t| {
+                                let q = body.tris[t as usize].map(|i| place(i, s1));
+                                let face = (q[1] - q[0]).cross(q[2] - q[0]).normalize_or_zero();
+                                // only what touches the skin has a side
+                                if (p - q[0]).dot(face) < 0.012 { face } else { Vec3::ZERO }
+                            });
+                            let faces = |t: u32| {
+                                let q = body.tris[t as usize].map(|i| place(i, s1));
+                                if (q[1] - q[0]).cross(q[2] - q[0]).normalize_or_zero().dot(lies) > -0.3 { f32::INFINITY } else { on_triangle(p, q[0], q[1], q[2]).1.length() }
+                            };
+                            let squeezed = lies != Vec3::ZERO && body_tree.nearest(p, SQUEEZES, faces).is_some();
+                            out.push((t, lies, if squeezed { SQUEEZED_OUT } else { STEPS_OUT }));
+                        }
+                    });
+                    scratch.skin.clear();
+                    scratch.push.clear();
+                    self.side.clear();
+                    for &(t, lies, p) in &scratch.found {
+                        scratch.skin.push(t);
+                        scratch.push.push(p);
+                        self.side.push(lies);
                     }
-                })
-                .concat();
-                skin = found.iter().map(|f| f.0).collect();
-                push = found.iter().map(|f| f.2).collect();
-                self.side = found.into_iter().map(|f| f.1).collect();
+                } else {
+                    scratch.skin.fill(None);
+                    scratch.push.fill(STEPS_OUT);
+                    self.side.fill(Vec3::ZERO);
+                }
             }
-            for (i, t) in skin.iter().enumerate() {
+            for (i, t) in scratch.skin.iter().enumerate() {
                 let Some(t) = t else { continue };
                 if self.light[i] <= 0.0 {
                     continue;
@@ -499,8 +589,8 @@ impl Cloth {
                 let deep = self.thick[i] + 0.0015 - if off.dot(face) > 0.0 { off.length() } else { off.dot(face) };
                 if deep > 0.0 {
                     let out = if off.dot(face) > 1e-4 { off.normalize() } else { face };
-                    self.at[i] += out * deep.min(push[i]);
-                    let slid = (self.at[i] - was[i]) - (here - blend(ids.map(|i| place(i, s0)), w));
+                    self.at[i] += out * deep.min(scratch.push[i]);
+                    let slid = (self.at[i] - scratch.was[i]) - (here - blend(ids.map(|i| place(i, s0)), w));
                     let slid = slid - out * slid.dot(out);
                     self.at[i] -= slid * (self.rub[i][0] * deep / slid.length().max(1e-12)).min(1.0);
                 }
@@ -521,34 +611,44 @@ impl Cloth {
                     self.at[j] -= pull;
                 }
             }
-            self.keep_apart(&near, &was);
-            self.stop_short(&near, &was, &whole, s0);
+            self.keep_apart(&scratch.near, &scratch.was);
+            self.stop_short(&mut scratch, &whole, s0);
             for i in 0..n {
-                self.speed[i] = (self.at[i] - was[i]) / h;
+                self.speed[i] = (self.at[i] - scratch.was[i]) / h;
             }
         }
+        self.body_tree = body_tree;
+        self.scratch = scratch;
     }
 
     /// Shortens each point's way so that nothing meets. Between two close parts
     /// stands a gap with two flat sides; neither part may use up more than
     /// 45 hundredths of it. Away from each other and past each other is free, and
     /// so is the way the wearer goes and turns as a whole.
-    fn stop_short(&mut self, near: &[Touch], was: &[Vec3], whole: &Whole, s: f32) {
+    fn stop_short(&mut self, scratch: &mut Scratch, whole: &Whole, s: f32) {
         let n = self.at.len();
         let far = 0.45 * SEE * self.span;
-        let all: Vec<Vec3> = was.iter().map(|p| whole.way(*p, s)).collect();
-        let mut go: Vec<Vec3> = self.at.iter().zip(was).zip(&all).map(|((a, b), all)| (*a - *b - *all).clamp_length_max(far)).collect();
+        scratch.all.clear();
+        scratch.all.extend(scratch.was.iter().map(|p| whole.way(*p, s)));
+        scratch.go.clear();
+        scratch.go.extend(
+            self.at
+                .iter()
+                .zip(&scratch.was)
+                .zip(&scratch.all)
+                .map(|((a, b), all)| (*a - *b - *all).clamp_length_max(far)),
+        );
         // First only what goes into a gap is taken off, so that folds that lie on each other can
         // still slide: a boot that is pulled up takes all the folds round it along.
         for _ in 0..6 {
             let mut less = false;
-            for t in near {
+            for t in &scratch.near {
                 let may = 0.40 * (t.gap - 1e-5).max(0.0);
                 for (i, w) in t.ids.iter().zip(t.w) {
                     let way = if w.is_sign_negative() { t.out } else { -t.out };
-                    let over = go[*i as usize].dot(way) - may;
+                    let over = scratch.go[*i as usize].dot(way) - may;
                     if over > 1e-7 {
-                        go[*i as usize] -= way * over;
+                        scratch.go[*i as usize] -= way * over;
                         less = true;
                     }
                 }
@@ -558,20 +658,21 @@ impl Cloth {
             }
         }
         // Where that takes them into another gap, they stop.
-        let mut part = vec![1.0f32; n];
-        for t in near {
+        scratch.part.clear();
+        scratch.part.resize(n, 1.0);
+        for t in &scratch.near {
             // a little for rounding, but never as much as what is left of the gap
             let may = 0.45 * (t.gap - 1e-5).max(0.0) + (0.1 * t.gap).min(2e-6);
             for (i, w) in t.ids.iter().zip(t.w) {
                 // sides are told apart by the sign of the weight, -0 included
-                let toward = if w.is_sign_negative() { go[*i as usize].dot(t.out) } else { -go[*i as usize].dot(t.out) };
+                let toward = if w.is_sign_negative() { scratch.go[*i as usize].dot(t.out) } else { -scratch.go[*i as usize].dot(t.out) };
                 if toward > may {
-                    part[*i as usize] = part[*i as usize].min(may / toward);
+                    scratch.part[*i as usize] = scratch.part[*i as usize].min(may / toward);
                 }
             }
         }
         for i in 0..n {
-            self.at[i] = was[i] + all[i] + go[i] * part[i];
+            self.at[i] = scratch.was[i] + scratch.all[i] + scratch.go[i] * scratch.part[i];
         }
     }
 
@@ -579,7 +680,7 @@ impl Cloth {
     /// Once through all triangles and once back: a single sweep one way passes
     /// errors along like a wave, which feeds on itself and shakes the cloth
     /// apart, while there and back again is a symmetric step that only calms.
-    fn weave(&mut self, h: f32) {
+    fn weave(&mut self, h: f32, held: &mut Vec<[f32; 3]>) {
         let per = 1.0 / (h * h);
         let one = |w: &Weave, held: &mut [f32; 3], at: &mut [Vec3], light: &[f32]| {
             let [a, b, c] = w.ids.map(|i| i as usize);
@@ -605,10 +706,11 @@ impl Cloth {
             let (fu, fv) = (e1 * w.u.x + e2 * w.u.y, e1 * w.v.x + e2 * w.v.y);
             pull(at, 2, fv * w.u.x + fu * w.v.x, fv * w.u.y + fu * w.v.y, fu.dot(fv), w.soft[2]);
         };
-        let mut held = vec![[0.0f32; 3]; self.weave.len()];
-        self.weave.iter().zip(&mut held).for_each(|(w, l)| one(w, l, &mut self.at, &self.light));
+        held.clear();
+        held.resize(self.weave.len(), [0.0f32; 3]);
+        self.weave.iter().zip(held.iter_mut()).for_each(|(w, l)| one(w, l, &mut self.at, &self.light));
         self.bend(h);
-        self.weave.iter().zip(&mut held).rev().for_each(|(w, l)| one(w, l, &mut self.at, &self.light));
+        self.weave.iter().zip(held.iter_mut()).rev().for_each(|(w, l)| one(w, l, &mut self.at, &self.light));
     }
 
     fn bend(&mut self, h: f32) {
@@ -705,7 +807,7 @@ impl Cloth {
     }
 
     /// Finds all that is close.
-    fn look(&mut self) -> Vec<Touch> {
+    fn look(&mut self, near: &mut Vec<Touch>) {
         let n = self.at.len();
         let see = SEE * self.span;
         let slack = 0.35 * self.span;
@@ -724,7 +826,9 @@ impl Cloth {
                 sides = Tree::new(self.edges.len(), side);
             }
             let reach = see + slack;
-            self.faces_near = split(n, |r, out| {
+            let mut faces_near = std::mem::take(&mut self.faces_near);
+            faces_near.clear();
+            split_into(n, &mut faces_near, |r, out| {
                 for i in r {
                     corners.touching(at[i] - reach, at[i] + reach, |t| {
                         let ids = self.tris[t as usize];
@@ -736,9 +840,10 @@ impl Cloth {
                         }
                     });
                 }
-            })
-            .concat();
-            self.sides_near = split(self.edges.len(), |r, out| {
+            });
+            let mut sides_near = std::mem::take(&mut self.sides_near);
+            sides_near.clear();
+            split_into(self.edges.len(), &mut sides_near, |r, out| {
                 for e in r {
                     let (lo, hi) = side(e as u32);
                     let [a, b] = self.edges[e];
@@ -754,10 +859,11 @@ impl Cloth {
                         }
                     });
                 }
-            })
-            .concat();
+            });
+            (self.faces_near, self.sides_near) = (faces_near, sides_near);
             (self.corners, self.sides) = (corners, sides);
-            self.seen = self.at.clone();
+            self.seen.clear();
+            self.seen.extend_from_slice(&self.at);
         }
         let at = &self.at;
         let touch = |ids: [u32; 4], w: [f32; 4], d: Vec3| {
@@ -765,7 +871,8 @@ impl Cloth {
             let (a, b) = (ids[0] as usize, ids[3] as usize);
             Touch { ids, w, out: d / gap.max(1e-12), gap, thick: (self.thick[a] + self.thick[b]) * 0.5, rub: self.rub[a][1].min(self.rub[b][1]) }
         };
-        let faces: Vec<Vec<Touch>> = split(self.faces_near.len(), |r, out| {
+        near.clear();
+        split_into(self.faces_near.len(), near, |r, out| {
             for [i, t] in &self.faces_near[r] {
                 let ids = self.tris[*t as usize];
                 let (p, q) = (at[*i as usize], ids.map(|i| at[i as usize]));
@@ -775,7 +882,7 @@ impl Cloth {
                 }
             }
         });
-        let sides: Vec<Vec<Touch>> = split(self.sides_near.len(), |r, out| {
+        split_into(self.sides_near.len(), near, |r, out| {
             for [e, f] in &self.sides_near[r] {
                 let ([a, b], [c, d]) = (self.edges[*e as usize], self.edges[*f as usize]);
                 let [p, q, r, s] = [a, b, c, d].map(|i| at[i as usize]);
@@ -785,7 +892,6 @@ impl Cloth {
                 }
             }
         });
-        faces.into_iter().chain(sides).flatten().collect()
     }
 
     fn keep_apart(&mut self, touches: &[Touch], was: &[Vec3]) {
@@ -852,7 +958,8 @@ impl Cloth {
     #[must_use]
     pub fn crossings(&self) -> usize {
         let tree = Tree::new(self.tris.len(), |t| bounds(&self.tris[t as usize].map(|i| self.at[i as usize]), 0.0));
-        split(self.edges.len(), |r, out| {
+        let mut hits = Vec::new();
+        split_into(self.edges.len(), &mut hits, |r, out| {
             for e in &self.edges[r] {
                 let [p, q] = e.map(|i| self.at[i as usize]);
                 tree.touching(p.min(q), p.max(q), |t| {
@@ -863,10 +970,8 @@ impl Cloth {
                     }
                 });
             }
-        })
-        .iter()
-        .map(Vec::len)
-        .sum()
+        });
+        hits.len()
     }
 
     /// Mean and largest stretch of the threads, as a share of their length.
@@ -1116,5 +1221,93 @@ mod tests {
         tris.extend(other);
         make_room(&mut at, &tris, 0.008, &[true; 242]);
         assert!((at[121 + 60].z - at[60].z - 0.008).abs() < 1e-4, "{}", at[121 + 60].z - at[60].z);
+    }
+
+    #[test]
+    fn cached_body_tree_and_scratch_match_fresh_steps() {
+        let plate = |cells: u32, y: f32, tilt: f32| {
+            let side = cells + 1;
+            let at: Vec<Vec3> = (0..side * side)
+                .map(|i| {
+                    let (x, z) = ((i % side) as f32 / cells as f32 - 0.5, (i / side) as f32 / cells as f32 - 0.5);
+                    Vec3::new(x, y + x * tilt, z)
+                })
+                .collect();
+            let tris: Vec<[u32; 3]> = (0..cells * cells)
+                .flat_map(|k| {
+                    let a = k / cells * side + k % cells;
+                    [[a, a + side, a + side + 1], [a, a + side + 1, a + 1]]
+                })
+                .collect();
+            (at, tris)
+        };
+        let mut g = sheet(0.14, 0.14, 0.02);
+        for p in &mut g.at {
+            *p += Vec3::new(-0.07, 0.03, 0.0);
+        }
+        let (from0, tris2) = plate(1, 0.0, 0.04);
+        let (to0, _) = plate(1, 0.002, 0.04);
+        let body0 = Body { from: from0, to: to0, tris: tris2 };
+
+        let mut cached = Cloth::new();
+        cached.wear(&g, &Fabric::LINEN);
+        let held_pts: Vec<u32> = (0..g.at.len() as u32).filter(|i| g.at[*i as usize].y > 0.16).collect();
+        cached.hold(held_pts.into_iter(), &body0);
+        let mut fresh = cached.clone();
+
+        for frame in 0..10 {
+            let y0 = frame as f32 * 0.002;
+            let y1 = y0 + 0.002;
+            if frame == 5 {
+                cached.let_go();
+                fresh.let_go();
+            }
+            let (body, expect_tris) = match frame {
+                5 => (Body::default(), 2),
+                6..=7 => {
+                    let (from, tris) = plate(4, y0, 0.03);
+                    let (to, _) = plate(4, y1, 0.03);
+                    (Body { from, to, tris }, 32)
+                }
+                8..=9 => {
+                    let (from, mut tris) = plate(4, y0, -0.02);
+                    let (to, _) = plate(4, y1, -0.02);
+                    tris.reverse();
+                    (Body { from, to, tris }, 32)
+                }
+                _ => {
+                    let (from, tris) = plate(1, y0, 0.04);
+                    let (to, _) = plate(1, y1, 0.04);
+                    (Body { from, to, tris }, 2)
+                }
+            };
+            fresh.body_tree = Tree::default();
+            fresh.body_key = BodyKey::default();
+            fresh.scratch = Scratch::default();
+
+            cached.step(&body, 1.0 / 60.0);
+            fresh.step(&body, 1.0 / 60.0);
+
+            assert_eq!(cached.body_tree.item_count(), expect_tris, "frame {frame}");
+            if frame != 5 {
+                assert_eq!(cached.body_key, BodyKey::of(&body), "frame {frame}");
+            }
+            assert_eq!(cached.crossings(), 0, "frame {frame}");
+            assert_eq!(cached.scratch.was.len(), cached.at.len());
+            assert_eq!(cached.scratch.skin.len(), cached.at.len());
+            assert_eq!(cached.scratch.push.len(), cached.at.len());
+            assert_eq!(cached.scratch.held_l.len(), cached.weave.len());
+            assert_eq!(cached.scratch.all.len(), cached.at.len());
+            assert_eq!(cached.scratch.go.len(), cached.at.len());
+            assert_eq!(cached.scratch.part.len(), cached.at.len());
+
+            let max_diff = cached
+                .at
+                .iter()
+                .zip(&fresh.at)
+                .map(|(a, b)| a.distance(*b))
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-5, "frame {frame}: max_diff={max_diff}");
+        }
     }
 }
