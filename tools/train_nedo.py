@@ -926,12 +926,79 @@ def _select_device(name: str) -> Any:
     return torch.device(name)
 
 
+def normalize_energy_loss(e_next: float, e0: float, mode: str) -> float:
+    """Scales implicit potential energy for balanced multi-garment training."""
+    if mode == "normalized":
+        return e_next / max(e0, 1.0e-12)
+    if mode == "raw":
+        return e_next
+    raise ValueError(f"unknown loss_mode: {mode!r} (expected 'normalized' or 'raw')")
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Savile NedoNet codec, parity checker, and trainer")
+    parser.add_argument("--verify-parity", metavar="FIXTURE", help="Verify NEDO0001 codec + NFIX0001 parity")
+    parser.add_argument("--verify-data", metavar="JSON", help="Validate exported Savile dataset JSON (stdlib only)")
+    parser.add_argument("--tol", type=float, default=1.0e-5, help="Max allowed abs diff for parity checks")
+    parser.add_argument("--data", metavar="JSON", help="Exported Savile/foreplay-people mesh dataset JSON")
+    parser.add_argument("--synthetic", action="store_true", help="Train on a tiny synthetic jersey sheet")
+    parser.add_argument("--init-weights", metavar="BIN", help="Optional starting NEDO0001 weights")
+    parser.add_argument("--export", metavar="BIN", help="Export final NEDO0001 weights to path")
+    parser.add_argument("--checkpoint-dir", metavar="DIR", help="Directory for periodic NEDO0001 checkpoints")
+    parser.add_argument("--save-every", type=int, default=100, help="Log/save checkpoint every N steps")
+    parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "mps"])
+    parser.add_argument("--steps", type=int, default=100)
+    parser.add_argument("--rounds", type=int, default=8)
+    parser.add_argument("--rollout-frames", type=int, default=1, help="Sequential frames unrolled per step (detached between frames)")
+    parser.add_argument("--carry-log-scale", action="store_true", help="Carry per-component log_scale across rollout frames (default: reset per frame)")
+    parser.add_argument("--loss-mode", default="normalized", choices=["normalized", "raw"], help="Per-garment loss scaling (default: normalized E_r/E0)")
+    parser.add_argument("--lr-schedule", default="cosine", choices=["cosine", "constant"], help="Learning-rate schedule (default: cosine)")
+    parser.add_argument("--dt", type=float, default=1.0 / 60.0)
+    parser.add_argument("--lr", type=float, default=2.0e-3)
+    parser.add_argument("--seed", type=int, default=1070)
+    parser.add_argument("--amp", action="store_true", help="Enable fp16 autocast on CUDA (default: fp32)")
+    return parser
+
+
+def verify_trainer_config_selftest() -> None:
+    """Pure-stdlib smoke check for normalized loss scaling and rollout CLI defaults."""
+    # Stiff linen (354.7 J) vs soft jersey (42.5 J): equal relative drop yields identical loss.
+    assert abs(normalize_energy_loss(21.25, 42.5, "normalized") - 0.5) < 1.0e-12
+    assert abs(normalize_energy_loss(177.35, 354.7, "normalized") - 0.5) < 1.0e-12
+    # Near-zero E0 guard never divides by zero.
+    assert math.isfinite(normalize_energy_loss(0.0, 0.0, "normalized"))
+    assert normalize_energy_loss(12.5, 42.5, "raw") == 12.5
+    try:
+        normalize_energy_loss(1.0, 1.0, "bogus")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for invalid loss_mode")
+
+    parser = build_arg_parser()
+    defaults = parser.parse_args([])
+    assert defaults.loss_mode == "normalized"
+    assert defaults.lr_schedule == "cosine"
+    assert defaults.rollout_frames == 1
+    assert defaults.rounds == 8
+    assert not defaults.carry_log_scale
+    roll = parser.parse_args(["--rollout-frames", "6", "--loss-mode", "raw", "--carry-log-scale"])
+    assert roll.rollout_frames == 6 and roll.loss_mode == "raw" and roll.carry_log_scale
+    print("trainer config selftest OK (loss_mode=normalized, lr_schedule=cosine, rollout_frames=1..N)")
+
+
 def train_self_supervised(args: argparse.Namespace) -> None:
     import torch
 
+    if args.rollout_frames < 1:
+        raise ValueError(f"--rollout-frames must be >= 1, got {args.rollout_frames}")
     torch.manual_seed(args.seed)
     device = _select_device(args.device)
-    print(f"training NedoNet ({NEDO_PARAM_COUNT} params) on device={device} amp={args.amp}")
+    print(
+        f"training NedoNet ({NEDO_PARAM_COUNT} params) on device={device} "
+        f"amp={args.amp} loss_mode={args.loss_mode} lr_schedule={args.lr_schedule} "
+        f"rounds={args.rounds} rollout_frames={args.rollout_frames}"
+    )
 
     if args.data:
         raw = json.loads(pathlib.Path(args.data).read_text())
@@ -947,6 +1014,7 @@ def train_self_supervised(args: argparse.Namespace) -> None:
         graph = build_mesh_graph(edges, len(s["x0"]))
         prepared.append(
             {
+                "name": s.get("name", "sample"),
                 "x0": torch.tensor(s["x0"], dtype=torch.float32, device=device),
                 "v0": torch.tensor(
                     s.get("v0", [[0.0, 0.0, 0.0]] * len(s["x0"])),
@@ -983,6 +1051,13 @@ def train_self_supervised(args: argparse.Namespace) -> None:
     if args.init_weights:
         load_torch_weights(net, load_nedo_weights(args.init_weights))
     optimizer = torch.optim.Adam(net.parameters(), lr=args.lr)
+    scheduler = (
+        torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=max(1, args.steps), eta_min=args.lr * 0.05
+        )
+        if args.lr_schedule == "cosine"
+        else None
+    )
     use_amp = bool(args.amp and device.type == "cuda")
     init_log_s = math.log(max(DEFAULT_INITIAL_SCALE, F32_TINY))
 
@@ -994,79 +1069,129 @@ def train_self_supervised(args: argparse.Namespace) -> None:
         sample = prepared[(step - 1) % len(prepared)]
         free_mask = (~sample["pinned"]).unsqueeze(-1).float()
         x = sample["x0"].clone()
+        v = sample["v0"].clone()
         dt_s = sample["dt"] if args.data else args.dt
         slow = math.exp(-sample["drag"] * dt_s)
-        y_pred = x + free_mask * (
-            sample["v0"] * (dt_s * slow) + sample["gravity"] * (dt_s * dt_s)
-        )
         last_g = torch.zeros_like(x)
         last_dx = torch.zeros_like(x)
         log_scale = torch.full((sample["n_comp"], 3), init_log_s, dtype=torch.float32, device=device)
 
         optimizer.zero_grad(set_to_none=True)
-        energy_loss = torch.zeros((), dtype=torch.float32, device=device)
+        total_loss = torch.zeros((), dtype=torch.float32, device=device)
+        last_ef = 0.0
+        last_e0 = 0.0
 
-        for _ in range(args.rounds):
-            x_req = x.detach().requires_grad_(True)
-            # Energy and analytic gradient stay fp32 even when --amp is enabled
-            # because stiff bending/stretch compliances overflow fp16.
-            e = savile_energy_torch(
-                x_req,
-                y_pred,
-                sample["inv_mass"],
-                dt_s,
-                sample["weave_ids"],
-                sample["weave_u"],
-                sample["weave_v"],
-                sample["weave_soft"],
-                sample["hinge_ids"],
-                sample["hinge_k"],
-                sample["hinge_soft"],
-                sample["hinge_set"],
-                sample["hinge_n0"],
-            )
-            (grad,) = torch.autograd.grad(e, x_req, create_graph=False)
-            with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-                moves, _dirs, _alpha, log_scale = net(
-                    grad.detach(),
-                    last_g,
-                    last_dx,
-                    log_scale,
-                    sample["pinned"],
-                    sample["neighbors"],
-                    sample["row_ptr"],
-                    sample["component_ids"],
-                    sample["component_lengths"],
+        for frame in range(args.rollout_frames):
+            x_start = x.detach()
+            v_cur = v.detach()
+            if frame > 0 and not args.carry_log_scale:
+                log_scale = torch.full(
+                    (sample["n_comp"], 3), init_log_s, dtype=torch.float32, device=device
                 )
-            dx = moves.float() * free_mask
-            log_scale = log_scale.float()
-            x = x + dx
-            last_g = grad.detach()
-            last_dx = dx
-            e_next = savile_energy_torch(
-                x,
-                y_pred,
-                sample["inv_mass"],
-                dt_s,
-                sample["weave_ids"],
-                sample["weave_u"],
-                sample["weave_v"],
-                sample["weave_soft"],
-                sample["hinge_ids"],
-                sample["hinge_k"],
-                sample["hinge_soft"],
-                sample["hinge_set"],
-                sample["hinge_n0"],
+            else:
+                log_scale = log_scale.detach()
+            last_g = last_g.detach()
+            last_dx = last_dx.detach()
+            y_pred = x_start + free_mask * (
+                v_cur * (dt_s * slow) + sample["gravity"] * (dt_s * dt_s)
             )
-            energy_loss = energy_loss + e_next
+            with torch.no_grad():
+                e0 = float(
+                    savile_energy_torch(
+                        x_start,
+                        y_pred,
+                        sample["inv_mass"],
+                        dt_s,
+                        sample["weave_ids"],
+                        sample["weave_u"],
+                        sample["weave_v"],
+                        sample["weave_soft"],
+                        sample["hinge_ids"],
+                        sample["hinge_k"],
+                        sample["hinge_soft"],
+                        sample["hinge_set"],
+                        sample["hinge_n0"],
+                    )
+                )
+            e0_denom = max(e0, 1.0e-12)
+            x_frame = x_start
+            frame_loss = torch.zeros((), dtype=torch.float32, device=device)
+            e_next_val = e0
 
-        loss = energy_loss / args.rounds
+            for _ in range(args.rounds):
+                x_req = x_frame.detach().requires_grad_(True)
+                # Energy and analytic gradient stay fp32 even when --amp is enabled
+                # because stiff bending/stretch compliances overflow fp16.
+                e = savile_energy_torch(
+                    x_req,
+                    y_pred,
+                    sample["inv_mass"],
+                    dt_s,
+                    sample["weave_ids"],
+                    sample["weave_u"],
+                    sample["weave_v"],
+                    sample["weave_soft"],
+                    sample["hinge_ids"],
+                    sample["hinge_k"],
+                    sample["hinge_soft"],
+                    sample["hinge_set"],
+                    sample["hinge_n0"],
+                )
+                (grad,) = torch.autograd.grad(e, x_req, create_graph=False)
+                with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                    moves, _dirs, _alpha, log_scale = net(
+                        grad.detach(),
+                        last_g,
+                        last_dx,
+                        log_scale,
+                        sample["pinned"],
+                        sample["neighbors"],
+                        sample["row_ptr"],
+                        sample["component_ids"],
+                        sample["component_lengths"],
+                    )
+                dx = moves.float() * free_mask
+                log_scale = log_scale.float()
+                x_frame = x_frame + dx
+                last_g = grad.detach()
+                last_dx = dx
+                e_next = savile_energy_torch(
+                    x_frame,
+                    y_pred,
+                    sample["inv_mass"],
+                    dt_s,
+                    sample["weave_ids"],
+                    sample["weave_u"],
+                    sample["weave_v"],
+                    sample["weave_soft"],
+                    sample["hinge_ids"],
+                    sample["hinge_k"],
+                    sample["hinge_soft"],
+                    sample["hinge_set"],
+                    sample["hinge_n0"],
+                )
+                e_next_val = float(e_next.detach())
+                scaled_e = (e_next / e0_denom) if args.loss_mode == "normalized" else e_next
+                frame_loss = frame_loss + scaled_e
+
+            total_loss = total_loss + (frame_loss / args.rounds)
+            x = x_frame.detach()
+            v = ((x - x_start) / max(dt_s, 1.0e-8)) * free_mask
+            last_e0 = e0
+            last_ef = e_next_val
+
+        loss = total_loss / args.rollout_frames
         loss.backward()
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
         optimizer.step()
+        if scheduler is not None:
+            scheduler.step()
 
         if step == 1 or step % max(1, args.save_every) == 0 or step == args.steps:
-            print(f"step {step:05d}/{args.steps} loss={float(loss.detach()):.6e}")
+            print(
+                f"step {step:05d}/{args.steps} [{sample['name']}] "
+                f"loss={float(loss.detach()):.6e} last_E={last_ef:.4f} (E0={last_e0:.4f})"
+            )
         if ckpt_dir is not None and args.save_every > 0 and step % args.save_every == 0:
             ckpt_path = ckpt_dir / f"nedo_step_{step:05d}.bin"
             save_nedo_weights(ckpt_path, export_torch_weights(net))
@@ -1077,23 +1202,7 @@ def train_self_supervised(args: argparse.Namespace) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Savile NedoNet codec, parity checker, and trainer")
-    parser.add_argument("--verify-parity", metavar="FIXTURE", help="Verify NEDO0001 codec + NFIX0001 parity")
-    parser.add_argument("--verify-data", metavar="JSON", help="Validate exported Savile dataset JSON (stdlib only)")
-    parser.add_argument("--tol", type=float, default=1.0e-5, help="Max allowed abs diff for parity checks")
-    parser.add_argument("--data", metavar="JSON", help="Exported Savile/foreplay-people mesh dataset JSON")
-    parser.add_argument("--synthetic", action="store_true", help="Train on a tiny synthetic jersey sheet")
-    parser.add_argument("--init-weights", metavar="BIN", help="Optional starting NEDO0001 weights")
-    parser.add_argument("--export", metavar="BIN", help="Export final NEDO0001 weights to path")
-    parser.add_argument("--checkpoint-dir", metavar="DIR", help="Directory for periodic NEDO0001 checkpoints")
-    parser.add_argument("--save-every", type=int, default=100, help="Log/save checkpoint every N steps")
-    parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "mps"])
-    parser.add_argument("--steps", type=int, default=100)
-    parser.add_argument("--rounds", type=int, default=4)
-    parser.add_argument("--dt", type=float, default=1.0 / 60.0)
-    parser.add_argument("--lr", type=float, default=1.0e-3)
-    parser.add_argument("--seed", type=int, default=1070)
-    parser.add_argument("--amp", action="store_true", help="Enable fp16 autocast on CUDA (default: fp32)")
+    parser = build_arg_parser()
     args = parser.parse_args()
 
     if args.verify_parity:
@@ -1101,6 +1210,7 @@ def main() -> int:
         return 0
     if args.verify_data:
         verify_dataset(args.verify_data)
+        verify_trainer_config_selftest()
         return 0
     if args.data or args.synthetic:
         train_self_supervised(args)
