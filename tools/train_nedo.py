@@ -485,6 +485,86 @@ def _max_abs_diff_nested(a: Any, b: Any) -> float:
     return abs(float(a) - float(b))
 
 
+def _check_finite_nested(val: Any, label: str) -> None:
+    if isinstance(val, (list, tuple)):
+        for item in val:
+            _check_finite_nested(item, label)
+    elif isinstance(val, bool):
+        return
+    elif isinstance(val, (int, float)):
+        if not math.isfinite(float(val)):
+            raise AssertionError(f"non-finite value in {label}: {val}")
+    else:
+        raise AssertionError(f"unexpected type in {label}: {type(val).__name__}")
+
+
+def verify_dataset(dataset_path: str | pathlib.Path) -> None:
+    """Validates an exported Savile JSON dataset schema, shapes, indices, and finiteness."""
+    raw = json.loads(pathlib.Path(dataset_path).read_text())
+    samples = raw["samples"] if isinstance(raw, dict) and "samples" in raw else [raw]
+    assert samples, "dataset contains zero samples"
+    required = [
+        "x0",
+        "inv_mass",
+        "pinned",
+        "edges",
+        "weave_ids",
+        "weave_u",
+        "weave_v",
+        "weave_soft",
+        "hinge_ids",
+        "hinge_k",
+        "hinge_soft",
+        "hinge_set",
+        "hinge_n0",
+    ]
+    summary: list[str] = []
+    for idx, s in enumerate(samples):
+        name = s.get("name", f"sample_{idx}")
+        for key in required:
+            assert key in s, f"{name}: missing required key {key!r}"
+            _check_finite_nested(s[key], f"{name}.{key}")
+        nv = len(s["x0"])
+        assert nv > 0, f"{name}: empty x0"
+        assert len(s["inv_mass"]) == nv and len(s["pinned"]) == nv
+        assert all(len(p) == 3 for p in s["x0"])
+        assert any(s["pinned"]) and not all(s["pinned"]), f"{name}: expected mixed pinned/free verts"
+        ne = len(s["edges"])
+        nw = len(s["weave_ids"])
+        nh = len(s["hinge_ids"])
+        assert ne > 0 and nw > 0 and nh > 0, f"{name}: empty topology"
+        assert all(len(e) == 2 and 0 <= e[0] < nv and 0 <= e[1] < nv for e in s["edges"])
+        assert len(s["weave_u"]) == nw and len(s["weave_v"]) == nw and len(s["weave_soft"]) == nw
+        assert all(len(t) == 3 and all(0 <= v < nv for v in t) for t in s["weave_ids"])
+        assert (
+            len(s["hinge_k"]) == nh
+            and len(s["hinge_soft"]) == nh
+            and len(s["hinge_set"]) == nh
+            and len(s["hinge_n0"]) == nh
+        )
+        assert all(len(h) == 4 and all(0 <= v < nv for v in h) for h in s["hinge_ids"])
+        if "v0" in s:
+            assert len(s["v0"]) == nv and all(len(v) == 3 for v in s["v0"])
+            _check_finite_nested(s["v0"], f"{name}.v0")
+        if "gravity" in s:
+            assert len(s["gravity"]) == 3
+            _check_finite_nested(s["gravity"], f"{name}.gravity")
+        if "drag" in s:
+            _check_finite_nested(s["drag"], f"{name}.drag")
+        if "body_verts" in s:
+            nb = len(s["body_verts"])
+            assert nb > 0 and len(s["body_normals"]) == nb and len(s["body_tris"]) > 0
+            assert all(len(t) == 3 and all(0 <= v < nb for v in t) for t in s["body_tris"])
+            _check_finite_nested(s["body_verts"], f"{name}.body_verts")
+            _check_finite_nested(s["body_normals"], f"{name}.body_normals")
+        graph = build_mesh_graph([(int(a), int(b)) for a, b in s["edges"]], nv)
+        pin_cnt = sum(1 for p in s["pinned"] if p)
+        summary.append(
+            f"{name}: {nv}v {nw}w {nh}h {ne}e pinned={pin_cnt} comps={graph['num_components']}"
+        )
+    print(f"dataset verified ({len(samples)} samples): " + " | ".join(summary))
+
+
 def verify_parity(fixture_path: str | pathlib.Path, tol: float = 1.0e-5) -> None:
     verify_codec_selftest()
     fx = load_parity_fixture(fixture_path)
@@ -868,6 +948,18 @@ def train_self_supervised(args: argparse.Namespace) -> None:
         prepared.append(
             {
                 "x0": torch.tensor(s["x0"], dtype=torch.float32, device=device),
+                "v0": torch.tensor(
+                    s.get("v0", [[0.0, 0.0, 0.0]] * len(s["x0"])),
+                    dtype=torch.float32,
+                    device=device,
+                ),
+                "gravity": torch.tensor(
+                    s.get("gravity", [0.0, -9.81, 0.0]),
+                    dtype=torch.float32,
+                    device=device,
+                ),
+                "drag": float(s.get("drag", 0.0)),
+                "dt": float(s.get("dt", args.dt)),
                 "inv_mass": torch.tensor(s["inv_mass"], dtype=torch.float32, device=device),
                 "pinned": torch.tensor(s["pinned"], dtype=torch.bool, device=device),
                 "weave_ids": torch.tensor(s["weave_ids"], dtype=torch.long, device=device),
@@ -891,7 +983,6 @@ def train_self_supervised(args: argparse.Namespace) -> None:
     if args.init_weights:
         load_torch_weights(net, load_nedo_weights(args.init_weights))
     optimizer = torch.optim.Adam(net.parameters(), lr=args.lr)
-    gravity = torch.tensor([0.0, -9.81, 0.0], dtype=torch.float32, device=device)
     use_amp = bool(args.amp and device.type == "cuda")
     init_log_s = math.log(max(DEFAULT_INITIAL_SCALE, F32_TINY))
 
@@ -903,7 +994,11 @@ def train_self_supervised(args: argparse.Namespace) -> None:
         sample = prepared[(step - 1) % len(prepared)]
         free_mask = (~sample["pinned"]).unsqueeze(-1).float()
         x = sample["x0"].clone()
-        y_pred = x + free_mask * (gravity * (args.dt * args.dt))
+        dt_s = sample["dt"] if args.data else args.dt
+        slow = math.exp(-sample["drag"] * dt_s)
+        y_pred = x + free_mask * (
+            sample["v0"] * (dt_s * slow) + sample["gravity"] * (dt_s * dt_s)
+        )
         last_g = torch.zeros_like(x)
         last_dx = torch.zeros_like(x)
         log_scale = torch.full((sample["n_comp"], 3), init_log_s, dtype=torch.float32, device=device)
@@ -919,7 +1014,7 @@ def train_self_supervised(args: argparse.Namespace) -> None:
                 x_req,
                 y_pred,
                 sample["inv_mass"],
-                args.dt,
+                dt_s,
                 sample["weave_ids"],
                 sample["weave_u"],
                 sample["weave_v"],
@@ -952,7 +1047,7 @@ def train_self_supervised(args: argparse.Namespace) -> None:
                 x,
                 y_pred,
                 sample["inv_mass"],
-                args.dt,
+                dt_s,
                 sample["weave_ids"],
                 sample["weave_u"],
                 sample["weave_v"],
@@ -984,6 +1079,7 @@ def train_self_supervised(args: argparse.Namespace) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Savile NedoNet codec, parity checker, and trainer")
     parser.add_argument("--verify-parity", metavar="FIXTURE", help="Verify NEDO0001 codec + NFIX0001 parity")
+    parser.add_argument("--verify-data", metavar="JSON", help="Validate exported Savile dataset JSON (stdlib only)")
     parser.add_argument("--tol", type=float, default=1.0e-5, help="Max allowed abs diff for parity checks")
     parser.add_argument("--data", metavar="JSON", help="Exported Savile/foreplay-people mesh dataset JSON")
     parser.add_argument("--synthetic", action="store_true", help="Train on a tiny synthetic jersey sheet")
@@ -1002,6 +1098,9 @@ def main() -> int:
 
     if args.verify_parity:
         verify_parity(args.verify_parity, tol=args.tol)
+        return 0
+    if args.verify_data:
+        verify_dataset(args.verify_data)
         return 0
     if args.data or args.synthetic:
         train_self_supervised(args)
