@@ -25,17 +25,20 @@ pub struct Trousers {
     /// Along the seam from the waist, between the legs, to the waist.
     pub rise: f32,
     /// From the knee down the leg hangs straight and gets this much wider to the hem, metres;
-    /// less than 0: it follows the leg.
+    /// less than 0: narrower. [`Self::FOLLOWS`]: it goes in and out with the leg.
     pub flare: f32,
 }
 
 impl Trousers {
+    /// For [`Self::flare`]: no straight line from the knee, but as the leg goes.
+    pub const FOLLOWS: f32 = -1.0;
     /// Stretch denim close to the leg all the way down.
-    pub const SKINNY: Self = Self { waist: -0.02, seat: -0.05, thigh: -0.05, knee: -0.01, calf: 0.0, rise: -0.02, flare: -1.0 };
+    pub const SKINNY: Self = Self { waist: -0.02, seat: -0.05, thigh: -0.05, knee: -0.01, calf: 0.0, rise: -0.02, flare: Self::FOLLOWS };
     /// Denim with little stretch, close at the seat and straight from the knee.
     pub const STRAIGHT: Self = Self { waist: 0.0, seat: 0.0, thigh: 0.03, knee: 0.08, calf: 0.08, rise: 0.0, flare: 0.0 };
-    /// A man's, with more room at the thigh.
-    pub const SLIM: Self = Self { waist: 0.0, seat: 0.01, thigh: 0.06, knee: 0.10, calf: 0.10, ..Self::STRAIGHT };
+    /// A man's, with more room at the thigh, and narrower towards the hem: size 32 is 60 cm round the
+    /// thigh, 42 cm round the knee and 34 to 36 cm at the hem.
+    pub const SLIM: Self = Self { waist: -0.01, seat: 0.0, thigh: 0.05, knee: 0.08, calf: 0.04, flare: -0.055, ..Self::STRAIGHT };
     /// Working trousers of raw denim: straight, with room everywhere.
     pub const LOOSE: Self = Self { waist: 0.02, seat: 0.07, thigh: 0.16, knee: 0.27, calf: 0.27, rise: 0.02, flare: 0.0 };
     /// Like [`Self::SKINNY`] down to the knee, and a little wider from there.
@@ -74,16 +77,18 @@ impl Trousers {
         let at_knee = round(knee.y) * (1.0 + self.knee);
         let own = |y: f32| round(y) * (1.0 + if y > knee.y { mix((fork - y) / (fork - knee.y), self.thigh, self.knee) } else { mix((knee.y - y) / (knee.y - calf), self.knee, self.calf) });
         let upper = fork - 0.10;
+        let follows = self.flare <= Self::FOLLOWS;
         let leg = |y: f32| {
             if y > calf && y < upper {
                 // a seam does not go in and out with every muscle: half way to a straight line,
                 // and closer to the leg where the cut is to stay close all the way
                 let straight = own(upper) + (own(calf) - own(upper)) * (upper - y) / (upper - calf);
-                let close = own(y) + (straight - own(y)).max(0.0) * if self.flare < 0.0 { 0.15 } else { 0.5 };
-                if y > knee.y || self.flare < 0.0 { return close }
+                let close = own(y) + (straight - own(y)).max(0.0) * if follows { 0.15 } else { 0.5 };
+                if y > knee.y || follows { return close }
             }
-            if y > knee.y || self.flare < 0.0 { return own(y) }
+            if y > knee.y || follows { return own(y) }
             let down = (knee.y - y) / (knee.y - hem).max(0.05);
+            if self.flare < 0.0 { return own(y).max(at_knee + self.flare * down) }
             own(y).max(at_knee * 1.04) + self.flare * down.powf(1.4)
         };
         let hips = [half(seat, true), half(seat, false)];
