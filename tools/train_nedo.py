@@ -834,6 +834,117 @@ def savile_energy_torch(
     return e_inertia + e_stretch + e_shear + e_bend
 
 
+def body_contact_penalty_stdlib(
+    x: list[list[float]],
+    body_verts: list[list[float]],
+    body_normals: list[list[float]],
+    pinned: list[bool],
+    margin: float = 0.004,
+    contact_radius: float = 0.06,
+) -> tuple[float, int, float]:
+    """Pure-stdlib mirror of `body_contact_penalty_torch` for CI selftests."""
+    if not body_verts or not body_normals or margin <= 0.0 or contact_radius <= 0.0:
+        return 0.0, 0, 0.0
+    free_cnt = 0
+    pen_sq_sum = 0.0
+    pen_cnt = 0
+    max_pen = 0.0
+    rad_sq = contact_radius * contact_radius
+    for i, p in enumerate(x):
+        if pinned[i]:
+            continue
+        free_cnt += 1
+        best_j = 0
+        best_d2 = float("inf")
+        for j, bv in enumerate(body_verts):
+            dx, dy, dz = p[0] - bv[0], p[1] - bv[1], p[2] - bv[2]
+            d2 = dx * dx + dy * dy + dz * dz
+            if d2 < best_d2:
+                best_d2 = d2
+                best_j = j
+        if best_d2 >= rad_sq:
+            continue
+        bv = body_verts[best_j]
+        bn = body_normals[best_j]
+        nlen = math.sqrt(bn[0] * bn[0] + bn[1] * bn[1] + bn[2] * bn[2])
+        if nlen < 1.0e-8:
+            continue
+        nx, ny, nz = bn[0] / nlen, bn[1] / nlen, bn[2] / nlen
+        sd = (p[0] - bv[0]) * nx + (p[1] - bv[1]) * ny + (p[2] - bv[2]) * nz
+        pen = margin - sd
+        if pen > 0.0:
+            pen_cnt += 1
+            if pen > max_pen:
+                max_pen = pen
+            norm_pen = pen / margin
+            pen_sq_sum += norm_pen * norm_pen
+    if free_cnt == 0:
+        return 0.0, 0, 0.0
+    return pen_sq_sum / free_cnt, pen_cnt, max_pen
+
+
+def body_contact_penalty_torch(
+    x: Any,
+    body_verts: Any,
+    body_normals: Any,
+    free_mask: Any,
+    margin: float = 0.004,
+    contact_radius: float = 0.06,
+) -> tuple[Any, int, float]:
+    """Differentiable one-sided tangent-plane repulsion using body verts/normals.
+
+    Returns `(mean_normalized_pen_sq, penetrating_vert_count, max_pen_meters)`.
+    The penalty is dimensionless (`(relu(margin - sd) / margin)^2` averaged over
+    free cloth vertices) so it stays scale-invariant across soft and stiff fabrics.
+    """
+    import torch
+
+    if body_verts is None or body_normals is None or body_verts.numel() == 0:
+        return torch.zeros((), dtype=x.dtype, device=x.device), 0, 0.0
+    with torch.no_grad():
+        dists = torch.cdist(x, body_verts, p=2.0)
+        nn_idx = torch.argmin(dists, dim=-1)
+        nn_dist = dists.gather(1, nn_idx.unsqueeze(-1)).squeeze(-1)
+        near = (nn_dist < contact_radius) & (free_mask.squeeze(-1) > 0.5)
+    p_nn = body_verts[nn_idx]
+    n_nn = body_normals[nn_idx]
+    sd = ((x - p_nn) * n_nn).sum(dim=-1)
+    pen = torch.relu(margin - sd) * near.to(x.dtype)
+    norm_pen = pen / max(margin, 1.0e-6)
+    denom = free_mask.sum().clamp(min=1.0)
+    mean_pen_sq = (norm_pen * norm_pen).sum() / denom
+    with torch.no_grad():
+        pen_cnt = int((pen > 0.0).sum().item())
+        max_pen = float(pen.max().item()) if pen.numel() > 0 else 0.0
+    return mean_pen_sq, pen_cnt, max_pen
+
+
+def project_body_torch(
+    x: Any,
+    body_verts: Any,
+    body_normals: Any,
+    free_mask: Any,
+    margin: float = 0.004,
+    contact_radius: float = 0.06,
+    max_push: float = 0.05,
+) -> Any:
+    """Stop-grad post-frame pushout mirroring Savile's asymmetric body-wins DAT."""
+    import torch
+
+    if body_verts is None or body_normals is None or body_verts.numel() == 0:
+        return x
+    with torch.no_grad():
+        dists = torch.cdist(x, body_verts, p=2.0)
+        nn_idx = torch.argmin(dists, dim=-1)
+        nn_dist = dists.gather(1, nn_idx.unsqueeze(-1)).squeeze(-1)
+        near = (nn_dist < contact_radius) & (free_mask.squeeze(-1) > 0.5)
+        p_nn = body_verts[nn_idx]
+        n_nn = body_normals[nn_idx]
+        sd = ((x - p_nn) * n_nn).sum(dim=-1)
+        push = (torch.relu(margin - sd).clamp(max=max_push) * near.to(x.dtype)).unsqueeze(-1)
+        return x + n_nn * push
+
+
 def _make_synthetic_sheet(nx: int = 5, ny: int = 5, spacing: float = 0.04) -> dict[str, Any]:
     """Small synthetic jersey sheet purely for `--synthetic` trainer smoke testing."""
     x0: list[list[float]] = []
@@ -962,6 +1073,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--carry-log-scale", action="store_true", help="Carry per-component log_scale across rollout frames (default: reset; unbounded log_scale can overflow float32)")
     parser.add_argument("--loss-mode", default="normalized", choices=["normalized", "raw"], help="Per-garment loss scaling (default: normalized E_r/E0)")
     parser.add_argument("--lr-schedule", default="cosine", choices=["cosine", "constant"], help="Learning-rate schedule (default: cosine)")
+    parser.add_argument("--contact-weight", type=float, default=0.0, help="Weight on dimensionless body signed-distance repulsion loss (default: 0.0, disabled)")
+    parser.add_argument("--contact-margin", type=float, default=0.004, help="Target clearance outside body surface in metres (default: 0.004)")
+    parser.add_argument("--contact-radius", type=float, default=0.06, help="Activation distance to nearest body vertex in metres (default: 0.06)")
+    parser.add_argument("--project-body", action="store_true", help="Project penetrating free vertices out along nearest body normal between rollout frames")
     parser.add_argument("--dt", type=float, default=1.0 / 60.0)
     parser.add_argument("--lr", type=float, default=2.0e-3)
     parser.add_argument("--seed", type=int, default=1070)
@@ -991,8 +1106,41 @@ def verify_trainer_config_selftest() -> None:
     assert defaults.rollout_frames == 1
     assert defaults.rounds == 8
     assert not defaults.carry_log_scale
-    roll = parser.parse_args(["--rollout-frames", "6", "--loss-mode", "raw", "--carry-log-scale"])
+    assert defaults.contact_weight == 0.0
+    assert abs(defaults.contact_margin - 0.004) < 1.0e-12
+    assert abs(defaults.contact_radius - 0.06) < 1.0e-12
+    assert not defaults.project_body
+    roll = parser.parse_args(
+        [
+            "--rollout-frames",
+            "6",
+            "--loss-mode",
+            "raw",
+            "--carry-log-scale",
+            "--contact-weight",
+            "0.5",
+            "--contact-margin",
+            "0.005",
+            "--contact-radius",
+            "0.08",
+            "--project-body",
+        ]
+    )
     assert roll.rollout_frames == 6 and roll.loss_mode == "raw" and roll.carry_log_scale
+    assert abs(roll.contact_weight - 0.5) < 1.0e-12 and roll.project_body
+    assert abs(roll.contact_margin - 0.005) < 1.0e-12 and abs(roll.contact_radius - 0.08) < 1.0e-12
+    # Pure-stdlib body-contact penalty checks:
+    # outside > margin -> 0, pinned inside -> 0, beyond contact_radius -> 0, free inside -> >0.
+    bv = [[0.0, 0.0, 0.0]]
+    bn = [[0.0, 2.0, 0.0]]  # non-unit normal verifies defensive normalization
+    p_out, c_out, m_out = body_contact_penalty_stdlib([[0.0, 0.01, 0.0]], bv, bn, [False], 0.004, 0.06)
+    assert p_out == 0.0 and c_out == 0 and m_out == 0.0
+    p_pin, c_pin, _ = body_contact_penalty_stdlib([[0.0, -0.01, 0.0]], bv, bn, [True], 0.004, 0.06)
+    assert p_pin == 0.0 and c_pin == 0
+    p_far, c_far, _ = body_contact_penalty_stdlib([[0.0, -0.20, 0.0]], bv, bn, [False], 0.004, 0.06)
+    assert p_far == 0.0 and c_far == 0
+    p_in, c_in, m_in = body_contact_penalty_stdlib([[0.0, -0.004, 0.0], [0.0, 0.02, 0.0]], bv, bn, [False, False], 0.004, 0.06)
+    assert c_in == 1 and abs(m_in - 0.008) < 1.0e-12 and abs(p_in - 2.0) < 1.0e-12
     ensure_finite_scalar(0.5, "selftest")
     for bad_v in (float("nan"), float("inf"), float("-inf")):
         try:
@@ -1001,7 +1149,10 @@ def verify_trainer_config_selftest() -> None:
             pass
         else:
             raise AssertionError(f"expected RuntimeError for non-finite {bad_v}")
-    print("trainer config selftest OK (loss_mode=normalized, lr_schedule=cosine, rollout_frames=1..N)")
+    print(
+        "trainer config selftest OK (loss_mode=normalized, lr_schedule=cosine, "
+        "rollout_frames=1..N, body_contact_penalty=OK)"
+    )
 
 
 def train_self_supervised(args: argparse.Namespace) -> None:
@@ -1009,12 +1160,20 @@ def train_self_supervised(args: argparse.Namespace) -> None:
 
     if args.rollout_frames < 1:
         raise ValueError(f"--rollout-frames must be >= 1, got {args.rollout_frames}")
+    if args.contact_weight < 0.0 or not math.isfinite(args.contact_weight):
+        raise ValueError(f"--contact-weight must be finite and >= 0, got {args.contact_weight}")
+    if args.contact_margin <= 0.0 or not math.isfinite(args.contact_margin):
+        raise ValueError(f"--contact-margin must be finite and > 0, got {args.contact_margin}")
+    if args.contact_radius <= 0.0 or not math.isfinite(args.contact_radius):
+        raise ValueError(f"--contact-radius must be finite and > 0, got {args.contact_radius}")
     torch.manual_seed(args.seed)
     device = _select_device(args.device)
     print(
         f"training NedoNet ({NEDO_PARAM_COUNT} params) on device={device} "
         f"amp={args.amp} loss_mode={args.loss_mode} lr_schedule={args.lr_schedule} "
-        f"rounds={args.rounds} rollout_frames={args.rollout_frames}"
+        f"rounds={args.rounds} rollout_frames={args.rollout_frames} "
+        f"contact_weight={args.contact_weight} contact_margin={args.contact_margin} "
+        f"contact_radius={args.contact_radius} project_body={args.project_body}"
     )
 
     if args.data:
@@ -1029,6 +1188,18 @@ def train_self_supervised(args: argparse.Namespace) -> None:
     for s in samples:
         edges = [(int(a), int(b)) for a, b in s["edges"]]
         graph = build_mesh_graph(edges, len(s["x0"]))
+        body_verts = None
+        body_normals = None
+        if "body_verts" in s and "body_normals" in s and s["body_verts"]:
+            body_verts = torch.tensor(s["body_verts"], dtype=torch.float32, device=device)
+            raw_bn = torch.tensor(s["body_normals"], dtype=torch.float32, device=device)
+            bn_len = torch.linalg.norm(raw_bn, dim=-1, keepdim=True).clamp(min=1.0e-8)
+            body_normals = raw_bn / bn_len
+        elif args.contact_weight > 0.0 or args.project_body:
+            print(
+                f"warning: sample {s.get('name', 'sample')!r} has no body_verts/body_normals; "
+                "body-contact penalty/projection skipped for this sample"
+            )
         prepared.append(
             {
                 "name": s.get("name", "sample"),
@@ -1056,6 +1227,8 @@ def train_self_supervised(args: argparse.Namespace) -> None:
                 "hinge_soft": torch.tensor(s["hinge_soft"], dtype=torch.float32, device=device),
                 "hinge_set": torch.tensor(s["hinge_set"], dtype=torch.float32, device=device),
                 "hinge_n0": torch.tensor(s["hinge_n0"], dtype=torch.float32, device=device),
+                "body_verts": body_verts,
+                "body_normals": body_normals,
                 "neighbors": torch.tensor(graph["neighbors"], dtype=torch.long, device=device),
                 "row_ptr": torch.tensor(graph["row_ptr"], dtype=torch.long, device=device),
                 "component_ids": torch.tensor(graph["component_ids"], dtype=torch.long, device=device),
@@ -1097,6 +1270,9 @@ def train_self_supervised(args: argparse.Namespace) -> None:
         total_loss = torch.zeros((), dtype=torch.float32, device=device)
         last_ef = 0.0
         last_e0 = 0.0
+        last_pen_cnt = 0
+        last_max_pen = 0.0
+        last_contact_loss = 0.0
 
         for frame in range(args.rollout_frames):
             x_start = x.detach()
@@ -1191,10 +1367,35 @@ def train_self_supervised(args: argparse.Namespace) -> None:
                 e_next_val = float(e_next.detach())
                 ensure_finite_scalar(e_next_val, f"step {step} [{sample['name']}] frame {frame} e_next")
                 scaled_e = (e_next / e0_denom) if args.loss_mode == "normalized" else e_next
+                if sample["body_verts"] is not None and (args.contact_weight > 0.0 or args.project_body):
+                    c_pen, pen_cnt, max_pen = body_contact_penalty_torch(
+                        x_frame,
+                        sample["body_verts"],
+                        sample["body_normals"],
+                        free_mask,
+                        margin=args.contact_margin,
+                        contact_radius=args.contact_radius,
+                    )
+                    c_val = float(c_pen.detach())
+                    ensure_finite_scalar(c_val, f"step {step} [{sample['name']}] frame {frame} contact")
+                    if args.contact_weight > 0.0:
+                        scaled_e = scaled_e + args.contact_weight * c_pen
+                    last_pen_cnt = pen_cnt
+                    last_max_pen = max_pen
+                    last_contact_loss = c_val
                 frame_loss = frame_loss + scaled_e
 
             total_loss = total_loss + (frame_loss / args.rounds)
             x = x_frame.detach()
+            if args.project_body and sample["body_verts"] is not None:
+                x = project_body_torch(
+                    x,
+                    sample["body_verts"],
+                    sample["body_normals"],
+                    free_mask,
+                    margin=args.contact_margin,
+                    contact_radius=args.contact_radius,
+                )
             v = ((x - x_start) / max(dt_s, 1.0e-8)) * free_mask
             last_e0 = e0
             last_ef = e_next_val
@@ -1207,10 +1408,15 @@ def train_self_supervised(args: argparse.Namespace) -> None:
         if scheduler is not None:
             scheduler.step()
 
-        if step == 1 or step % max(1, args.save_every) == 0 or step == args.steps:
+        if step <= len(prepared) or step % max(1, args.save_every) == 0 or step == args.steps:
+            extra = (
+                f" pen={last_pen_cnt} max_pen_mm={last_max_pen * 1000.0:.2f} contact={last_contact_loss:.4e}"
+                if (args.contact_weight > 0.0 or args.project_body)
+                else ""
+            )
             print(
                 f"step {step:05d}/{args.steps} [{sample['name']}] "
-                f"loss={float(loss.detach()):.6e} last_E={last_ef:.4f} (E0={last_e0:.4f})"
+                f"loss={float(loss.detach()):.6e} last_E={last_ef:.4f} (E0={last_e0:.4f}){extra}"
             )
         if ckpt_dir is not None and args.save_every > 0 and step % args.save_every == 0:
             ckpt_path = ckpt_dir / f"nedo_step_{step:05d}.bin"

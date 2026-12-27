@@ -8,7 +8,7 @@
 
 use bevy_math::{Vec2, Vec3};
 use savile::nedo::export_training_sample_json;
-use savile::{Arms, Body, Cloth, Design, Fabric, Line, Measures, Top};
+use savile::{Arms, Body, Cloth, Design, Fabric, Line, Lower, Measures, Top};
 use std::path::PathBuf;
 
 /// Watertight mannequin mesh matching `Measures::mannequin()` tube radii.
@@ -103,6 +103,7 @@ fn main() {
     let (measures, body) = mannequin_body();
     let dt = 1.0 / 60.0;
 
+    // Sample 1 & 2 preserved from v1/v2 dataset for apples-to-apples comparison.
     let tee_design = Design { edge: 0.04, ..Design::default() };
     let mut tee = Cloth::new();
     tee.wear(&tee_design.cut(&measures), &Fabric::JERSEY);
@@ -118,19 +119,58 @@ fn main() {
     linen.wear(&linen_design.cut(&measures), &Fabric::LINEN);
     pin_shoulders(&mut linen, 0.025);
 
+    // Sample 3: existing Savile trousers pattern in stiff TWILL, pinned at waistband.
+    let trousers_design = Design {
+        top: Top::Waist { rise: 0.0 },
+        lower: Lower::Legs { to: 3.0, close: 0.5, ease: 0.08, flare: 0.0 },
+        edge: 0.045,
+        ..Design::default()
+    };
+    let mut trousers = Cloth::new();
+    trousers.wear(&trousers_design.cut(&measures), &Fabric::TWILL);
+    pin_shoulders(&mut trousers, 0.03);
+
+    // Sample 4: existing Savile strap dress pattern in draped RAYON, pinned at straps.
+    let dress_design = Design {
+        top: Top::Neck { line: Line::Square, wide: 0.09, front: 0.12, back: 0.08 },
+        arms: Arms::Strap(0.04),
+        fit: 0.7,
+        lower: Lower::Hem { to: 1.6, flare: 0.4 },
+        edge: 0.045,
+        ..Design::default()
+    };
+    let mut dress = Cloth::new();
+    dress.wear(&dress_design.cut(&measures), &Fabric::RAYON);
+    pin_shoulders(&mut dress, 0.025);
+
+    for (label, cloth) in [
+        ("mannequin_jersey_tee", &tee),
+        ("mannequin_linen_shirt", &linen),
+        ("mannequin_twill_trousers", &trousers),
+        ("mannequin_rayon_dress", &dress),
+    ] {
+        assert_eq!(cloth.crossings(), 0, "{label} initial garment has crossings");
+    }
+
     let s1 = export_training_sample_json("mannequin_jersey_tee", &tee, Some(&body), dt);
     let s2 = export_training_sample_json("mannequin_linen_shirt", &linen, Some(&body), dt);
-    let json = format!("{{\"schema\":\"savile-nedo-dataset-v1\",\"samples\":[{s1},{s2}]}}");
+    let s3 = export_training_sample_json("mannequin_twill_trousers", &trousers, Some(&body), dt);
+    let s4 = export_training_sample_json("mannequin_rayon_dress", &dress, Some(&body), dt);
+    let json = format!("{{\"schema\":\"savile-nedo-dataset-v1\",\"samples\":[{s1},{s2},{s3},{s4}]}}");
 
     std::fs::write(&out_path, &json).expect("write dataset json");
     println!(
-        "wrote {} ({} bytes, 2 samples: tee={}v/{}t, linen={}v/{}t, body={}v/{}t)",
+        "wrote {} ({} bytes, 4 samples: tee={}v/{}t, linen={}v/{}t, trousers={}v/{}t, dress={}v/{}t, body={}v/{}t)",
         out_path.display(),
         json.len(),
         tee.at.len(),
         tee.tris.len(),
         linen.at.len(),
         linen.tris.len(),
+        trousers.at.len(),
+        trousers.tris.len(),
+        dress.at.len(),
+        dress.tris.len(),
         body.from.len(),
         body.tris.len()
     );
