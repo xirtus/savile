@@ -3,7 +3,7 @@
 Clothes made the way a tailor makes them: measure the person, draw the pieces, sew them, and let the cloth hang.
 Everything is numbers and rules in Rust. There are no downloaded garments in it.
 
-![The pieces of a fitted T-shirt. Edges with the same number are sewn together.](pictures/fitted-t-shirt.svg)
+![The pieces of a fitted dress shirt, with darts, cuffs and a curved hem. Edges with the same number are sewn together.](pictures/dress-shirt.svg)
 
 *A fitted T-shirt, drawn by Savile. Edges with the same number are sewn together.*
 

@@ -25,13 +25,25 @@ pub struct Block {
     pub cap: f32,
     /// How far under the armpit the armhole goes, metres.
     pub deep: f32,
+    /// Like `arm`, at the wrist or wherever the sleeve ends.
+    pub wrist: f32,
+    /// How deep the cuff is, metres; 0 for a plain hem. The sleeve above it is a sixth wider.
+    pub cuff: f32,
+    /// How much higher the hem is at the sides, metres: a shirt tail.
+    pub tail: f32,
+    /// What each of the two darts at the waist takes in, metres: in front, and behind.
+    pub darts: [f32; 2],
 }
 
 impl Block {
     /// Thin cotton with some stretch, on the skin.
-    pub const STRETCH: Self = Self { chest: -0.04, waist: -0.07, hips: -0.05, arm: 0.0, cap: 0.0, deep: 0.008 };
+    pub const STRETCH: Self = Self { chest: -0.04, waist: -0.07, hips: -0.05, arm: 0.0, cap: 0.0, deep: 0.008, wrist: 0.0, cuff: 0.0, tail: 0.0, darts: [0.0; 2] };
     /// A T-shirt that fits.
-    pub const TEE: Self = Self { chest: 0.07, waist: 0.17, hips: 0.07, arm: 0.14, cap: 0.002, deep: 0.022 };
+    pub const TEE: Self = Self { chest: 0.07, waist: 0.17, hips: 0.07, arm: 0.14, cap: 0.002, deep: 0.022, wrist: 0.14, cuff: 0.0, tail: 0.0, darts: [0.0; 2] };
+    /// A man's fitted dress shirt: two darts in the back, cuffs, longer in front and behind than at the sides.
+    pub const SHIRT: Self = Self { chest: 0.09, waist: 0.14, hips: 0.09, arm: 0.17, cap: 0.006, deep: 0.024, wrist: 0.26, cuff: 0.060, tail: 0.070, darts: [0.0, 0.020] };
+    /// A woman's shirt, close round the waist: darts in front as well.
+    pub const BLOUSE: Self = Self { chest: 0.06, waist: 0.07, hips: 0.06, arm: 0.13, cap: 0.006, deep: 0.020, wrist: 0.22, cuff: 0.055, tail: 0.045, darts: [0.018, 0.022] };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -54,6 +66,19 @@ pub struct Piece {
     pub name: &'static str,
     /// One after the other from the middle of the top to the middle of the bottom.
     pub edges: Vec<(Edge, Vec<Vec2>)>,
+    /// Cloth folded away inside the piece: top, outer, lower and inner corner.
+    pub darts: Vec<[Vec2; 4]>,
+}
+
+/// Cloth is gathered in over this much on both sides of a dart, metres.
+const TAKEN: f32 = 0.045;
+
+/// How much narrower the cloth is at `p` than it was before its darts were sewn: 1 for as wide.
+fn taken(darts: &[[Vec2; 4]], p: Vec2) -> f32 {
+    darts.iter().map(|[top, out, low, inner]| {
+        let deep = if p.y > out.y { (top.y - p.y) / (top.y - out.y) } else { (p.y - low.y) / (out.y - low.y) }.clamp(0.0, 1.0) * (out.x - inner.x);
+        1.0 - deep / TAKEN * (1.0 - (p.x.abs() - top.x).abs() / TAKEN).max(0.0)
+    }).product()
 }
 
 impl Piece {
@@ -107,6 +132,9 @@ impl Pattern {
             let spot = |p: Vec2| Vec2::new((p.x - lo.x) * 100.0 + x, (hi.y - p.y) * 100.0 + 8.0);
             let line = |l: &[Vec2]| l.iter().fold(String::new(), |mut s, p| { let q = spot(*p); let _ = write!(s, "{:.2},{:.2} ", q.x, q.y); s });
             let _ = writeln!(out, r##"<polygon points="{}" fill="#f4efe6"/>"##, line(&all));
+            for d in &piece.darts {
+                let _ = writeln!(out, r##"<polygon points="{}" fill="#fff" stroke="#333" stroke-width="0.35"/>"##, line(d));
+            }
             for (e, l) in &piece.edges {
                 let seam = self.seams.iter().position(|s| s.a == (n, *e) || s.b == (n, *e));
                 let ink = seam.map_or("#333", |k| INKS[k % INKS.len()]);
@@ -196,6 +224,18 @@ impl Block {
             }).sum::<f32>() / 5.0;
             body * (1.0 + ease(y)) / 2.0
         };
+        // The darts run from under the shoulder blades, or the breast, to over the seat.
+        let dart = |front: bool| {
+            let deep = self.darts[usize::from(!front)];
+            let x = half(m.waist, front) * if front { 0.46 } else { 0.55 };
+            let (high, low) = (m.waist + (bust - m.waist) * if front { 0.70 } else { 0.95 }, (m.waist - 0.15).max(s.hem + 0.4 * self.tail + 0.02));
+            (deep > 0.0 && low < m.waist - 0.03).then(|| [Vec2::new(x, high), Vec2::new(x + deep / 2.0, m.waist), Vec2::new(x, low), Vec2::new(x - deep / 2.0, m.waist)])
+        };
+        // what they take is added at the side
+        let half = |y: f32, front: bool| {
+            let more = dart(front).map_or(0.0, |[top, out, low, inner]| if y > out.y { (top.y - y) / (top.y - out.y) } else { (y - low.y) / (out.y - low.y) }.clamp(0.0, 1.0) * (out.x - inner.x));
+            half(y, front) + more
+        };
         let body = |front: bool| {
             let dip = Vec2::new(0.0, neck.y - if front { front_drop } else { back_drop });
             let drop = neck.y - dip.y;
@@ -205,9 +245,19 @@ impl Block {
             let up = tip.y - pitch.y;
             let mut hole = curve(tip, tip + Vec2::new(-0.006, -0.35 * up), pitch + Vec2::Y * 0.4 * up, pitch);
             hole.extend(bow(pitch, pitch - Vec2::Y * 0.45 * (pitch.y - pit), under - Vec2::X * 0.55 * (under.x - pitch.x), under));
-            let n = ((pit - s.hem) / 0.02).ceil().max(2.0) as usize;
-            let side: Vec<Vec2> = (0..=n).map(|k| { let y = pit + (s.hem - pit) * k as f32 / n as f32; Vec2::new(half(y, front), y) }).collect();
+            let end = s.hem + self.tail;
+            let n = ((pit - end) / 0.02).ceil().max(2.0) as usize;
+            let side: Vec<Vec2> = (0..=n).map(|k| { let y = pit + (end - pit) * k as f32 / n as f32; Vec2::new(half(y, front), y) }).collect();
             let low = side[n];
+            let middle = Vec2::new(0.0, s.hem);
+            let hem = if self.tail > 0.0 {
+                let flat = Vec2::new(low.x * 0.36, s.hem);
+                let mut v = curve(low, low - Vec2::X * 0.26 * low.x, flat + Vec2::X * 0.32 * low.x, flat);
+                v.extend([flat, middle]);
+                v
+            } else {
+                vec![low, middle]
+            };
             Piece {
                 name: if front { "front" } else { "back" },
                 edges: vec![
@@ -215,8 +265,9 @@ impl Block {
                     (Edge::Shoulder, vec![neck, tip]),
                     (Edge::Armhole, hole),
                     (Edge::Side, side),
-                    (Edge::Hem, vec![low, Vec2::new(0.0, s.hem)]),
+                    (Edge::Hem, hem),
                 ],
+                darts: dart(front).into_iter().collect(),
             }
         };
         let (mut front, mut back) = (body(true), body(false));
@@ -239,14 +290,21 @@ impl Block {
         }
         let high = lo;
         let end = -(s.sleeve - high).max(0.025);
-        let wrist = (m.arm(s.far.min(1.72)) * (1.0 + self.arm) / 2.0 + if s.far > 1.5 { 0.004 } else { 0.0 }).min(whole / 2.0);
+        let wrist = (m.arm(s.far.min(1.72)) * (1.0 + self.wrist) / 2.0 + if s.far > 1.5 { 0.004 } else { 0.0 }).min(whole / 2.0);
         let sleeve = |front: bool| Piece {
             name: if front { "sleeve front" } else { "sleeve back" },
             edges: vec![
                 (Edge::Armhole, cap(whole / 2.0, high, front)),
-                (Edge::Side, vec![Vec2::new(whole / 2.0, 0.0), Vec2::new(wrist, end)]),
+                (Edge::Side, if self.cuff > 0.0 && end + self.cuff < -0.05 {
+                    // pleated into the cuff
+                    let top = end + self.cuff;
+                    vec![Vec2::new(whole / 2.0, 0.0), Vec2::new(wrist * 1.17, top + 0.012), Vec2::new(wrist, top), Vec2::new(wrist, end)]
+                } else {
+                    vec![Vec2::new(whole / 2.0, 0.0), Vec2::new(wrist, end)]
+                }),
                 (Edge::Hem, vec![Vec2::new(wrist, end), Vec2::new(0.0, end)]),
             ],
+            darts: vec![],
         };
         let pieces = vec![front, back, sleeve(true), sleeve(false)];
         // The cap fits as a whole; how it is shared out between front and back is up to the cloth.
@@ -619,7 +677,10 @@ pub(crate) fn tailor(s: &mut Sewn, p: &Pattern, edge: f32) -> Option<usize> {
             if wide(q) * wide(s.flat[*i]) * side <= 0.0 {
                 turned += 1;
             }
-            s.rest[*i] = q;
+            // a dart takes cloth away across it
+            let mid = (q[0] + q[1] + q[2]) / 3.0;
+            let less = taken(&piece.darts, mid);
+            s.rest[*i] = q.map(|p| Vec2::new(mid.x + (p.x - mid.x) * less, p.y));
         }
         wrong += turned;
     }
@@ -679,14 +740,14 @@ mod tests {
         assert_eq!(s.rest.len(), s.tris.len(), "{d:?} fell back to the plain cut");
         // as much cloth as the pieces have, both sides
         let area = |l: Vec<Vec2>| (0..l.len()).map(|i| l[i].perp_dot(l[(i + 1) % l.len()])).sum::<f32>().abs();
-        let pieces: f32 = p.pieces.iter().map(|p| area(p.edges.iter().flat_map(|e| e.1.iter().copied()).collect())).sum();
+        let pieces: f32 = p.pieces.iter().map(|p| area(p.edges.iter().flat_map(|e| e.1.iter().copied()).collect()) - p.darts.iter().map(|d| area(d.to_vec())).sum::<f32>()).sum();
         let cloth: f32 = s.rest.iter().map(|q| wide(*q).abs()).sum();
         assert!((cloth / (2.0 * pieces) - 1.0).abs() < 0.03, "{d:?}: {cloth} of {}", 2.0 * pieces);
     }
 
     #[test]
     fn shirts_take_the_shape_of_their_pieces() {
-        for block in [Block::STRETCH, Block::TEE] {
+        for block in [Block::STRETCH, Block::TEE, Block::SHIRT, Block::BLOUSE] {
             for long in [0.20, 0.35, 1.0] {
                 for edge in [0.012, 0.018, 0.024] {
                     sound(&Design { block: Some(block), fit: 0.8, ease: 0.05, arms: Arms::Sleeve { long, wide: 0.03 }, lower: Lower::Hem { to: 0.4, flare: 0.0 }, edge, ..Design::default() });
@@ -697,7 +758,7 @@ mod tests {
 
     #[test]
     fn jeans_take_the_shape_of_their_pieces() {
-        for t in [Trousers::SKINNY, Trousers::BOOTCUT] {
+        for t in [Trousers::SKINNY, Trousers::BOOTCUT, Trousers::STRAIGHT, Trousers::SLIM, Trousers::LOOSE] {
             for edge in [0.012, 0.018, 0.024] {
                 let d = Design { trousers: Some(t), top: Top::Waist { rise: 0.03 }, arms: Arms::Strap(0.0), fit: 1.0, ease: -0.015, lower: Lower::Legs { to: 3.0, close: 0.95, ease: 0.0, flare: t.flare.max(0.0) }, edge, ..Design::default() };
                 sound(&d);
