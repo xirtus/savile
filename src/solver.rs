@@ -498,7 +498,8 @@ impl Cloth {
         // Where that takes them into another gap, they stop.
         let mut part = vec![1.0f32; n];
         for t in near {
-            let may = 0.45 * (t.gap - 1e-5).max(0.0) + 2e-6;
+            // a little for rounding, but never as much as what is left of the gap
+            let may = 0.45 * (t.gap - 1e-5).max(0.0) + (0.1 * t.gap).min(2e-6);
             for (i, w) in t.ids.iter().zip(t.w) {
                 // sides are told apart by the sign of the weight, -0 included
                 let toward = if w.is_sign_negative() { go[*i as usize].dot(t.out) } else { -go[*i as usize].dot(t.out) };

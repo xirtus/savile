@@ -248,13 +248,21 @@ impl Measures {
         self.round(along.truncate(), |p| (*p - at).dot(along).abs() < 0.012 && p.distance(at) < 0.11)
     }
 
-    /// Round the left leg at height `y`, below the crotch.
+    /// Round the left leg at height `y`, below the crotch, by the points of the skin near there. The
+    /// loose clothes are cut by this; [`Self::shin`] is truer.
     #[must_use]
     pub fn leg(&self, y: f32) -> f32 {
-        if let Some(l) = self.slice(y).into_iter().filter(|l| l.len() > 8 && l.iter().all(|p| p.x > 0.0) && l.iter().any(|p| (p.x - self.joints[3].x).abs() < 0.06)).max_by_key(Vec::len) {
-            return tape(l).iter().sum();
-        }
         self.round(Vec2::Y, |p| (p.y - y).abs() < 0.012 && p.x > 0.0)
+    }
+
+    /// Round the left leg alone at height `y`, by the faces where there are some.
+    #[must_use]
+    pub fn shin(&self, y: f32) -> f32 {
+        let knee = self.joints[3].x;
+        match self.slice(y).into_iter().filter(|l| l.len() > 8 && l.iter().all(|p| p.x > -0.006) && l.iter().any(|p| (p.x - knee).abs() < 0.06)).max_by_key(Vec::len) {
+            Some(l) => tape(l).iter().sum(),
+            None => self.leg(y),
+        }
     }
 
     /// Middle of the left leg at height `y`, from the crotch down.
