@@ -141,6 +141,9 @@ pub struct Cloth {
 
 /// How far each point looks round, in edges.
 const SEE: f32 = 0.33;
+/// How far cloth in the skin is pushed out at once, metres. Less, and tight trousers are pulled
+/// through the knees and the seat in a squat; without a limit, cloth that starts deep would jump.
+const STEPS_OUT: f32 = 0.015;
 
 /// Most threads that cloth is worked out on; 0: one for each core.
 static THREADS: AtomicUsize = AtomicUsize::new(0);
@@ -437,7 +440,7 @@ impl Cloth {
                 let deep = self.thick[i] + 0.0015 - if off.dot(face) > 0.0 { off.length() } else { off.dot(face) };
                 if deep > 0.0 {
                     let out = if off.dot(face) > 1e-4 { off.normalize() } else { face };
-                    self.at[i] += out * deep.min(0.004);
+                    self.at[i] += out * deep.min(STEPS_OUT);
                     let slid = (self.at[i] - was[i]) - (here - blend(ids.map(|i| place(i, s0)), w));
                     let slid = slid - out * slid.dot(out);
                     self.at[i] -= slid * (self.rub[i][0] * deep / slid.length().max(1e-12)).min(1.0);
