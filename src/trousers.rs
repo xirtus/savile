@@ -53,7 +53,7 @@ impl Trousers {
         let trunks: Vec<[f32; 2]> = (0..rows(seat, band + 0.02)).map(|k| m.trunk(seat + 0.01 * k as f32)).collect();
         let trunk = |y: f32| between(&trunks, seat, y);
         let low = hem.min(knee.y - 0.20) - 0.04;
-        let legs: Vec<[f32; 2]> = (0..rows(low, fork - 0.02)).map(|k| [m.leg(low + 0.01 * k as f32); 2]).collect();
+        let legs: Vec<[f32; 2]> = (0..rows(low, fork - 0.02)).map(|k| [m.shin(low + 0.01 * k as f32); 2]).collect();
         let half = |y: f32, front: bool| {
             let body = (-2..=2).map(|k| {
                 let [f, b] = trunk((y + 0.010 * k as f32).max(seat));
