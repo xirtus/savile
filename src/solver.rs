@@ -121,25 +121,25 @@ pub fn make_room(skin: &mut [Vec3], tris: &[[u32; 3]], need: f32, soft: &[bool])
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Weave {
-    ids: [u32; 3],
+pub(crate) struct Weave {
+    pub(crate) ids: [u32; 3],
     /// Rows of the inverse of the flat triangle: weights of the edges.
-    u: Vec2,
-    v: Vec2,
+    pub(crate) u: Vec2,
+    pub(crate) v: Vec2,
     /// Compliance across, up, bias, over the area.
-    soft: [f32; 3],
+    pub(crate) soft: [f32; 3],
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Hinge {
-    ids: [u32; 4],
-    k: [f32; 4],
-    soft: f32,
+pub(crate) struct Hinge {
+    pub(crate) ids: [u32; 4],
+    pub(crate) k: [f32; 4],
+    pub(crate) soft: f32,
     /// Both triangles together, m².
-    area: f32,
+    pub(crate) area: f32,
     /// The bend it has taken on for good, as `off` in [`Cloth::bend`].
-    set: f32,
-    crease: [f32; 2],
+    pub(crate) set: f32,
+    pub(crate) crease: [f32; 2],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -814,6 +814,38 @@ impl Cloth {
                 self.at[ids[k]] += push * (t.w[k] * self.light[ids[k]] / sum);
             }
         }
+    }
+
+    pub(crate) fn weave_elements(&self) -> &[Weave] {
+        &self.weave
+    }
+
+    pub(crate) fn hinge_elements(&self) -> &[Hinge] {
+        &self.hinges
+    }
+
+    pub(crate) fn edge_list(&self) -> &[[u32; 2]] {
+        &self.edges
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn thicknesses(&self) -> &[f32] {
+        &self.thick
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn friction_pairs(&self) -> &[[f32; 2]] {
+        &self.rub
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn held_points(&self) -> &[(u32, u32, Vec3, f32)] {
+        &self.held
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn button_pairs(&self) -> &[(u32, u32, f32)] {
+        &self.buttons
     }
 
     /// How many edges go through a triangle of the cloth: 0, always.

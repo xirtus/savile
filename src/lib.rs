@@ -24,6 +24,7 @@
 #![allow(clippy::needless_range_loop, clippy::type_complexity)]
 
 pub mod near;
+pub mod nedo;
 mod block;
 mod design;
 mod pattern;
