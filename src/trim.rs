@@ -15,6 +15,8 @@ use std::collections::HashMap;
 pub enum Stuff {
     /// The cloth of the garment.
     Cloth,
+    /// The same cloth, its other side out: a hem turned up.
+    Reverse,
     /// Ribbed knit.
     Rib,
     Button,
@@ -355,7 +357,7 @@ impl<'a> Lay<'a> {
             let along = (out[b].0 - out[a].0).normalize_or(Vec3::X);
             let (at, n) = out[i];
             let away = along.cross(n).normalize_or(Vec3::NEG_Y);
-            let away = if away.dot(at - mid) + 0.02 * away.dot(Vec3::NEG_Y) < 0.0 { -away } else { away };
+            let away = if away.dot((at - mid).with_y(0.0)) + 0.02 * away.dot(Vec3::NEG_Y) < 0.0 { -away } else { away };
             [at, along, away, n]
         }).collect()
     }

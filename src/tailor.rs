@@ -209,7 +209,9 @@ impl Measures {
         (0..70).map(|k| hip + 0.02 - 0.005 * k as f32).find(|y| apart(*y)).unwrap_or(self.crotch).max(self.crotch)
     }
 
-    pub(crate) fn for_trousers(&self) -> Self {
+    /// The same, with the crotch where the legs really part: what [`Trousers`](crate::Trousers) are cut by.
+    #[must_use]
+    pub fn for_trousers(&self) -> Self {
         Self { crotch: self.fork(), ..self.clone() }
     }
 

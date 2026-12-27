@@ -32,7 +32,13 @@ pub struct Trousers {
 impl Trousers {
     /// Stretch denim close to the leg all the way down.
     pub const SKINNY: Self = Self { waist: -0.02, seat: -0.05, thigh: -0.05, knee: -0.01, calf: 0.0, rise: -0.02, flare: -1.0 };
-    /// The same down to the knee, and a little wider from there.
+    /// Denim with little stretch, close at the seat and straight from the knee.
+    pub const STRAIGHT: Self = Self { waist: 0.0, seat: 0.0, thigh: 0.03, knee: 0.08, calf: 0.08, rise: 0.0, flare: 0.0 };
+    /// A man's, with more room at the thigh.
+    pub const SLIM: Self = Self { waist: 0.02, seat: 0.02, thigh: 0.06, knee: 0.10, calf: 0.10, ..Self::STRAIGHT };
+    /// Working trousers of raw denim: straight, with room everywhere.
+    pub const LOOSE: Self = Self { waist: 0.02, seat: 0.07, thigh: 0.16, knee: 0.27, calf: 0.27, rise: 0.02, flare: 0.0 };
+    /// Like [`Self::SKINNY`] down to the knee, and a little wider from there.
     pub const BOOTCUT: Self = Self { knee: 0.0, calf: 0.04, flare: 0.09, ..Self::SKINNY };
 
     /// Draws the front and the back of the left leg: `x` out from the middle of the seat.
@@ -70,9 +76,10 @@ impl Trousers {
         let upper = fork - 0.10;
         let leg = |y: f32| {
             if y > calf && y < upper {
-                // a seam does not go in and out with every muscle: half way to a straight line
+                // a seam does not go in and out with every muscle: half way to a straight line,
+                // and closer to the leg where the cut is to stay close all the way
                 let straight = own(upper) + (own(calf) - own(upper)) * (upper - y) / (upper - calf);
-                let close = (own(y) + straight.max(own(y))) * 0.5;
+                let close = own(y) + (straight - own(y)).max(0.0) * if self.flare < 0.0 { 0.15 } else { 0.5 };
                 if y > knee.y || self.flare < 0.0 { return close }
             }
             if y > knee.y || self.flare < 0.0 { return own(y) }
@@ -132,7 +139,8 @@ impl Trousers {
             };
             // so high in the middle that it goes round the body
             let need = crotch[n] * (1.0 + self.rise);
-            let (mut lo, mut hi) = (-0.05, 0.08);
+            // a low waist must not dip behind, or it slides down when one bends
+            let (mut lo, mut hi) = (if n == 1 { 0.022 } else { -0.05 }, 0.08);
             for _ in 0..24 {
                 let mid = (lo + hi) * 0.5;
                 if long(&hook(mid)) < need { lo = mid } else { hi = mid }
@@ -148,6 +156,7 @@ impl Trousers {
                     (Edge::Hem, vec![side[side.len() - 1], inner[0]]),
                     (Edge::Inseam, inner),
                 ],
+                darts: vec![],
             }
         };
         Pattern {

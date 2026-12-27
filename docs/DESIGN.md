@@ -176,3 +176,21 @@ Slim dress shirt: [Proper Cloth](https://propercloth.com). Knit cut smaller than
 
 Corrected from the advice this began with: our clothes are flat panels already; thin cotton cut 5 to 15 % smaller is too tight;
 "angle the shoulder seam 15 to 20 degrees backwards" is the shoulder's slope downwards.
+
+## The fitted shirt
+
+Measured on a bought pattern of a man's fitted dress shirt and the man it was drawn for (the numbers only; the files are not here):
+
+- Waist 14 to 16 % wider than the body, seat 11 %, chest about 4 % at the fullest place.
+- Two darts in the back, each 2 cm deep and 34 cm long, about 14 cm out from the middle.
+- Yoke across the back, its seam about 8 cm under the neck.
+- The hem is about 8 cm higher at the sides than in front and behind.
+- Sleeve 39 cm round the upper arm, 27.5 cm above the cuff, pleated into a cuff of 25.5 cm that is 6 cm deep.
+- Collar 46 cm long and 4 cm wide on a stand of 42 cm.
+
+`Block::SHIRT` follows these. `Block::BLOUSE` is a guess from it: closer at the waist, darts in front as well.
+A dart is not cut into the sheet: the cloth beside it is taken in, which gives the same shape.
+
+## Trousers for men
+
+`Trousers::STRAIGHT`, `SLIM` and `LOOSE` are guesses by eye from photographs, made of the same four pieces.
