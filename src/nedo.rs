@@ -1819,7 +1819,7 @@ impl NedoNet {
             }
             #[cfg(target_arch = "aarch64")]
             {
-                linear_rows_neon(input, rows, wt, bs, out_d, in_d, out);
+                linear_rows_safe_blocked(input, rows, wt, bs, out_d, in_d, out);
                 return;
             }
             #[cfg(not(target_arch = "aarch64"))]
@@ -2218,8 +2218,128 @@ unsafe fn linear_rows_avx2_fma(
     }
 }
 
-/// Baseline NEON `MR=4 x NR=8` FMA micro-kernel for `aarch64` (Apple Silicon / ARM64).
+/// Safe, zero-`unsafe` cache-blocked GEMM (`NR=16`, `MR=4`, `KC=128` packed `8 KiB` weight
+/// panel) for `out_d` multiples of 16. Keeps `wt[k..k+128, o0..o0+16]` contiguous in L1D and
+/// uses 16 accumulators (+ 4 weight + 4 scalar broadcasts = 24/32 NEON registers, zero spills).
+/// For large matrices (`rows * in_d * out_d >= 512_000`), shards row tiles across up to 4
+/// worker threads with zero false sharing on `out`.
 #[cfg(target_arch = "aarch64")]
+fn linear_rows_safe_blocked(
+    input: &[f32],
+    rows: usize,
+    wt: &[f32],
+    bs: &[f32],
+    out_d: usize,
+    in_d: usize,
+    out: &mut [f32],
+) {
+    assert!(out_d >= 16 && out_d.is_multiple_of(16));
+    assert!(input.len() >= rows * in_d);
+    assert!(wt.len() >= in_d * out_d);
+    assert!(bs.len() >= out_d);
+    assert!(out.len() >= rows * out_d);
+
+    let tile_rows = 4usize;
+    let total_macs = rows * in_d * out_d;
+    let threads = if total_macs >= 512_000 && rows >= 32 {
+        std::thread::available_parallelism().map(|c| c.get()).unwrap_or(4).min(4)
+    } else {
+        1
+    };
+
+    let run_chunk = |in_chunk: &[f32], out_chunk: &mut [f32]| {
+        let c_rows = out_chunk.len() / out_d;
+        const KC: usize = 128;
+        let mut w_pack = [[0.0f32; 16]; KC];
+        let mut o0 = 0usize;
+        while o0 < out_d {
+            let b_arr: [f32; 16] = bs[o0..o0 + 16].try_into().unwrap();
+            let mut k0 = 0usize;
+            while k0 < in_d {
+                let k_len = (in_d - k0).min(KC);
+                for kk in 0..k_len {
+                    let src = (k0 + kk) * out_d + o0;
+                    w_pack[kk].copy_from_slice(&wt[src..src + 16]);
+                }
+                let wp = &w_pack[..k_len];
+                let first_k = k0 == 0;
+                let mut r0 = 0usize;
+                while r0 + tile_rows <= c_rows {
+                    let x0 = &in_chunk[r0 * in_d + k0..][..k_len];
+                    let x1 = &in_chunk[(r0 + 1) * in_d + k0..][..k_len];
+                    let x2 = &in_chunk[(r0 + 2) * in_d + k0..][..k_len];
+                    let x3 = &in_chunk[(r0 + 3) * in_d + k0..][..k_len];
+                    let (mut a0, mut a1, mut a2, mut a3) = if first_k {
+                        (b_arr, b_arr, b_arr, b_arr)
+                    } else {
+                        (
+                            out_chunk[r0 * out_d + o0..][..16].try_into().unwrap(),
+                            out_chunk[(r0 + 1) * out_d + o0..][..16].try_into().unwrap(),
+                            out_chunk[(r0 + 2) * out_d + o0..][..16].try_into().unwrap(),
+                            out_chunk[(r0 + 3) * out_d + o0..][..16].try_into().unwrap(),
+                        )
+                    };
+                    for kk in 0..k_len {
+                        let wv = wp[kk];
+                        let (v0, v1, v2, v3) = (x0[kk], x1[kk], x2[kk], x3[kk]);
+                        for j in 0..16 {
+                            let wj = wv[j];
+                            a0[j] = v0.mul_add(wj, a0[j]);
+                            a1[j] = v1.mul_add(wj, a1[j]);
+                            a2[j] = v2.mul_add(wj, a2[j]);
+                            a3[j] = v3.mul_add(wj, a3[j]);
+                        }
+                    }
+                    out_chunk[r0 * out_d + o0..][..16].copy_from_slice(&a0);
+                    out_chunk[(r0 + 1) * out_d + o0..][..16].copy_from_slice(&a1);
+                    out_chunk[(r0 + 2) * out_d + o0..][..16].copy_from_slice(&a2);
+                    out_chunk[(r0 + 3) * out_d + o0..][..16].copy_from_slice(&a3);
+                    r0 += tile_rows;
+                }
+                for r in r0..c_rows {
+                    let xr = &in_chunk[r * in_d + k0..][..k_len];
+                    let mut acc: [f32; 16] = if first_k {
+                        b_arr
+                    } else {
+                        out_chunk[r * out_d + o0..][..16].try_into().unwrap()
+                    };
+                    for kk in 0..k_len {
+                        let wv = wp[kk];
+                        let xv = xr[kk];
+                        for j in 0..16 {
+                            acc[j] = xv.mul_add(wv[j], acc[j]);
+                        }
+                    }
+                    out_chunk[r * out_d + o0..][..16].copy_from_slice(&acc);
+                }
+                k0 += KC;
+            }
+            o0 += 16;
+        }
+    };
+
+    if threads <= 1 {
+        run_chunk(&input[..rows * in_d], &mut out[..rows * out_d]);
+    } else {
+        let row_tiles = rows.div_ceil(tile_rows);
+        let per_rows = row_tiles.div_ceil(threads) * tile_rows;
+        std::thread::scope(|s| {
+            let mut in_rem = &input[..rows * in_d];
+            let mut out_rem = &mut out[..rows * out_d];
+            while !out_rem.is_empty() {
+                let take_rows = (out_rem.len() / out_d).min(per_rows);
+                let (in_c, in_rest) = in_rem.split_at(take_rows * in_d);
+                let (out_c, out_rest) = out_rem.split_at_mut(take_rows * out_d);
+                in_rem = in_rest;
+                out_rem = out_rest;
+                s.spawn(move || run_chunk(in_c, out_c));
+            }
+        });
+    }
+}
+
+/// Baseline NEON `MR=4 x NR=8` FMA micro-kernel for `aarch64` (Apple Silicon / ARM64).
+#[cfg(all(target_arch = "aarch64", test))]
 fn linear_rows_neon(
     input: &[f32],
     rows: usize,
@@ -3379,6 +3499,42 @@ mod tests {
         }
         let simd_gemm_ms = t_simd_g.elapsed().as_secs_f64() * 1000.0;
 
+        #[cfg(target_arch = "aarch64")]
+        {
+            let (mut old_best, mut new_best) = (f64::MAX, f64::MAX);
+            for _ in 0..3 {
+                let t_old = std::time::Instant::now();
+                for _ in 0..iters {
+                    linear_rows_neon(&scratch.features, n, &net.packed_f32[OFFSETS.enc0_w..OFFSETS.enc0_w + NEDO_IN_FEATURES * w], &net.weights[OFFSETS.enc0_b..OFFSETS.enc0_b + w], w, NEDO_IN_FEATURES, &mut scratch.tmp_w);
+                    linear_rows_neon(&scratch.tmp_w, n, &net.packed_f32[OFFSETS.enc1_w..OFFSETS.enc1_w + w * w], &net.weights[OFFSETS.enc1_b..OFFSETS.enc1_b + w], w, w, &mut scratch.h);
+                    linear_rows_neon(&scratch.tmp_w2, n, &net.packed_f32[OFFSETS.b_proj_w..OFFSETS.b_proj_w + w * w], &net.weights[OFFSETS.b_proj_b..OFFSETS.b_proj_b + w], w, w, &mut scratch.tmp_w);
+                    linear_rows_neon(&scratch.tmp_w, n, &net.packed_f32[OFFSETS.b_mlp0_w..OFFSETS.b_mlp0_w + w * mlp], &net.weights[OFFSETS.b_mlp0_b..OFFSETS.b_mlp0_b + mlp], mlp, w, &mut scratch.tmp_mlp);
+                    linear_rows_neon(&scratch.tmp_mlp, n, &net.packed_f32[OFFSETS.b_mlp1_w..OFFSETS.b_mlp1_w + mlp * w], &net.weights[OFFSETS.b_mlp1_b..OFFSETS.b_mlp1_b + w], w, mlp, &mut scratch.tmp_w);
+                    linear_rows_neon(&scratch.tmp_w, n, &net.packed_f32[OFFSETS.dir0_w..OFFSETS.dir0_w + w * w], &net.weights[OFFSETS.dir0_b..OFFSETS.dir0_b + w], w, w, &mut scratch.tmp_w2);
+                    sink += scratch.tmp_w2[0];
+                }
+                old_best = old_best.min(t_old.elapsed().as_secs_f64() * 1000.0);
+
+                let t_new = std::time::Instant::now();
+                for _ in 0..iters {
+                    net.linear_rows(&scratch.features, n, (OFFSETS.enc0_w, OFFSETS.enc0_b, w, NEDO_IN_FEATURES), &mut scratch.tmp_w);
+                    net.linear_rows(&scratch.tmp_w, n, (OFFSETS.enc1_w, OFFSETS.enc1_b, w, w), &mut scratch.h);
+                    net.linear_rows(&scratch.tmp_w2, n, (OFFSETS.b_proj_w, OFFSETS.b_proj_b, w, w), &mut scratch.tmp_w);
+                    net.linear_rows(&scratch.tmp_w, n, (OFFSETS.b_mlp0_w, OFFSETS.b_mlp0_b, mlp, w), &mut scratch.tmp_mlp);
+                    net.linear_rows(&scratch.tmp_mlp, n, (OFFSETS.b_mlp1_w, OFFSETS.b_mlp1_b, w, mlp), &mut scratch.tmp_w);
+                    net.linear_rows(&scratch.tmp_w, n, (OFFSETS.dir0_w, OFFSETS.dir0_b, w, w), &mut scratch.tmp_w2);
+                    sink += scratch.tmp_w2[0];
+                }
+                new_best = new_best.min(t_new.elapsed().as_secs_f64() * 1000.0);
+            }
+            eprintln!(
+                "ABBA (min of 3): old_neon={:.3} ms/it -> safe_blocked_4t={:.3} ms/it ({:.2}x)",
+                old_best / iters as f64,
+                new_best / iters as f64,
+                old_best / new_best.max(1.0e-9)
+            );
+        }
+
         let t_act = std::time::Instant::now();
         for _ in 0..iters {
             apply_silu_f32(&mut scratch.tmp_w);
@@ -3451,5 +3607,31 @@ mod tests {
             ln_ms / iters as f64,
             nb_ms / iters as f64,
         );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn linear_rows_safe_blocked_matches_scalar_edge_shapes() {
+        for (rows, in_d, out_d) in [
+            (0, 9, 16),
+            (1, 9, 16),
+            (3, 128, 16),
+            (4, 129, 32),
+            (5, 96, 96),
+            (31, 96, 96),
+            (32, 129, 96),
+            (33, 257, 96),
+            (67, 384, 96),
+        ] {
+            let input: Vec<f32> = (0..rows * in_d).map(|i| ((i * 37 % 97) as f32 - 48.0) * 0.01).collect();
+            let wt: Vec<f32> = (0..in_d * out_d).map(|i| ((i * 53 % 89) as f32 - 44.0) * 0.01).collect();
+            let bs: Vec<f32> = (0..out_d).map(|i| (i as f32 - 8.0) * 0.003).collect();
+            let mut ref_out = vec![0.0f32; rows * out_d];
+            let mut fast_out = vec![0.0f32; rows * out_d];
+            linear_rows_scalar_tiled(&input, rows, &wt, &bs, out_d, in_d, &mut ref_out);
+            linear_rows_safe_blocked(&input, rows, &wt, &bs, out_d, in_d, &mut fast_out);
+            let max_d = ref_out.iter().zip(&fast_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_d < 1e-5, "rows={rows} in_d={in_d} out_d={out_d} max_d={max_d}");
+        }
     }
 }
