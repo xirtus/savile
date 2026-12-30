@@ -203,10 +203,11 @@ fn seg_seg_dist_sq_f32(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3) -> f32 {
     }
     let (c, b) = (d1.dot(r), d1.dot(d2));
     let den = a * e - b * b;
-    let s = if den > 1e-6 * a * e {
+    // Ill-conditioned / near-parallel edges fall back conservatively to `between_edges` (f64).
+    let s = if den > 1e-4 * a * e {
         ((b * f - c * e) / den).clamp(0.0, 1.0)
     } else {
-        0.5
+        return 0.0;
     };
     let t_raw = (b * s + f) / e;
     let (s, t) = if t_raw < 0.0 {
@@ -1401,5 +1402,22 @@ mod tests {
                 .fold(0.0f32, f32::max);
             assert!(max_diff < 1e-5, "frame {frame}: max_diff={max_diff}");
         }
+    }
+
+    #[test]
+    fn near_parallel_seg_prefilter_is_conservative() {
+        let (p0, p1) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.1, 0.0, 0.0));
+        let (q0, q1) = (Vec3::new(0.0, 0.01359, 0.0), Vec3::new(0.1, 0.01368, 0.0));
+        let reach = 0.0136f32;
+        let reach_sq = reach * reach;
+        let reach_pad_sq = (reach + 2e-5) * (reach + 2e-5);
+        assert!(between_edges(p0, p1, q0, q1).2.length_squared() < reach_sq);
+        assert!(
+            seg_seg_dist_sq_f32(p0, p1, q0, q1) <= reach_pad_sq,
+            "prefilter dropped a valid near-parallel candidate"
+        );
+        // Well-conditioned far pair is still rejected.
+        let (r0, r1) = (Vec3::new(0.0, 0.2, 0.0), Vec3::new(0.0, 0.2, 0.1));
+        assert!(seg_seg_dist_sq_f32(p0, p1, r0, r1) > reach_pad_sq);
     }
 }
