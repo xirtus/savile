@@ -104,18 +104,38 @@ struct Node {
     n: u32,
 }
 
+/// Squared distance from point `p` to axis-aligned box `lo..=hi` (`0.0` when inside).
+#[inline]
+#[must_use]
+pub(crate) fn box_point_dist_sq(lo: Vec3, hi: Vec3, p: Vec3) -> f32 {
+    (lo - p).max(p - hi).max(Vec3::ZERO).length_squared()
+}
+
+/// Squared distance between axis-aligned boxes `a_lo..=a_hi` and `b_lo..=b_hi` (`0.0` when overlapping).
+#[inline]
+#[must_use]
+pub(crate) fn box_box_dist_sq(a_lo: Vec3, a_hi: Vec3, b_lo: Vec3, b_hi: Vec3) -> f32 {
+    (a_lo - b_hi).max(b_lo - a_hi).max(Vec3::ZERO).length_squared()
+}
+
 /// A tree of boxes round items that move but keep their number.
 #[derive(Clone, Debug, Default)]
 pub struct Tree {
     nodes: Vec<Node>,
     items: Vec<u32>,
+    /// Per-item cached AABBs (`len == items.len()`), updated on every `refit`.
+    bounds: Vec<(Vec3, Vec3)>,
 }
 
 impl Tree {
     /// `bounds(i)` is the box of item `i`.
     #[must_use]
     pub fn new(n: usize, bounds: impl Fn(u32) -> (Vec3, Vec3)) -> Self {
-        let mut t = Self { nodes: vec![Node { lo: Vec3::ZERO, hi: Vec3::ZERO, at: 0, n: n as u32 }], items: (0..n as u32).collect() };
+        let mut t = Self {
+            nodes: vec![Node { lo: Vec3::ZERO, hi: Vec3::ZERO, at: 0, n: n as u32 }],
+            items: (0..n as u32).collect(),
+            bounds: vec![(Vec3::ZERO, Vec3::ZERO); n],
+        };
         let mid: Vec<Vec3> = (0..n as u32).map(|i| -> Vec3 { let (a, b) = bounds(i); a + b }).collect();
         let mut open = vec![0usize];
         while let Some(k) = open.pop() {
@@ -142,11 +162,22 @@ impl Tree {
 
     /// Fits the boxes to where the items are now.
     pub fn refit(&mut self, bounds: impl Fn(u32) -> (Vec3, Vec3)) {
+        if self.bounds.len() != self.items.len() {
+            self.bounds.resize(self.items.len(), (Vec3::ZERO, Vec3::ZERO));
+        }
         // children always come after their parent
         for k in (0..self.nodes.len()).rev() {
             let n = self.nodes[k];
             let (lo, hi) = if n.n > 0 {
-                self.items[n.at as usize..(n.at + n.n) as usize].iter().map(|i| bounds(*i)).fold((Vec3::MAX, Vec3::MIN), |(a, b), (c, d)| (a.min(c), b.max(d)))
+                let mut lo = Vec3::MAX;
+                let mut hi = Vec3::MIN;
+                for &i in &self.items[n.at as usize..(n.at + n.n) as usize] {
+                    let b = bounds(i);
+                    self.bounds[i as usize] = b;
+                    lo = lo.min(b.0);
+                    hi = hi.max(b.1);
+                }
+                (lo, hi)
             } else if self.items.is_empty() {
                 (Vec3::MAX, Vec3::MIN)
             } else {
@@ -157,13 +188,20 @@ impl Tree {
         }
     }
 
+    /// Cached box `(lo, hi)` of item `i` from the last `new` or `refit`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn item_bounds(&self, i: u32) -> (Vec3, Vec3) {
+        self.bounds[i as usize]
+    }
+
     /// How many items are in the tree.
     #[must_use]
     pub fn item_count(&self) -> usize {
         self.items.len()
     }
 
-    /// Calls `f` with every item in a leaf whose box touches `lo..hi`.
+    /// Calls `f` with every item whose box touches `lo..hi`.
     pub fn touching(&self, lo: Vec3, hi: Vec3, mut f: impl FnMut(u32)) {
         if self.items.is_empty() || self.nodes.is_empty() {
             return;
@@ -177,7 +215,12 @@ impl Tree {
                 continue;
             }
             if k.n > 0 {
-                self.items[k.at as usize..(k.at + k.n) as usize].iter().for_each(|i| f(*i));
+                for &i in &self.items[k.at as usize..(k.at + k.n) as usize] {
+                    let (bl, bh) = self.bounds[i as usize];
+                    if !bl.cmpgt(hi).any() && !bh.cmplt(lo).any() {
+                        f(i);
+                    }
+                }
             } else {
                 open[n] = k.at;
                 open[n + 1] = k.at + 1;
@@ -188,32 +231,54 @@ impl Tree {
 
     /// The item nearest to `p` within `reach`; `far(i)` is its distance.
     pub fn nearest(&self, p: Vec3, reach: f32, mut far: impl FnMut(u32) -> f32) -> Option<u32> {
-        if self.items.is_empty() || self.nodes.is_empty() {
+        if reach <= 0.0 {
             return None;
         }
-        let (mut best, mut found) = (reach, None);
-        let gap = |n: &Node| (n.lo - p).max(p - n.hi).max(Vec3::ZERO).length();
-        let mut open = [0u32; 64];
+        self.nearest_sq(p, reach * reach, |i| {
+            let d = far(i);
+            d * d
+        })
+    }
+
+    /// The item nearest to `p` with squared distance `< reach_sq`; `far_sq(i)` is its squared distance.
+    pub fn nearest_sq(&self, p: Vec3, reach_sq: f32, mut far_sq: impl FnMut(u32) -> f32) -> Option<u32> {
+        if self.items.is_empty() || self.nodes.is_empty() || reach_sq <= 0.0 {
+            return None;
+        }
+        let (mut best_sq, mut found) = (reach_sq, None);
+        let mut open = [(0u32, box_point_dist_sq(self.nodes[0].lo, self.nodes[0].hi, p)); 64];
         let mut n = 1;
         while n > 0 {
             n -= 1;
-            let k = self.nodes[open[n] as usize];
-            if gap(&k) >= best {
+            let (idx, d_sq) = open[n];
+            if d_sq >= best_sq {
                 continue;
             }
+            let k = self.nodes[idx as usize];
             if k.n > 0 {
-                for i in &self.items[k.at as usize..(k.at + k.n) as usize] {
-                    let d = far(*i);
-                    if d < best {
-                        (best, found) = (d, Some(*i));
+                for &i in &self.items[k.at as usize..(k.at + k.n) as usize] {
+                    let (bl, bh) = self.bounds[i as usize];
+                    if box_point_dist_sq(bl, bh, p) >= best_sq {
+                        continue;
+                    }
+                    let item_sq = far_sq(i);
+                    if item_sq < best_sq {
+                        (best_sq, found) = (item_sq, Some(i));
                     }
                 }
             } else {
                 let (a, b) = (k.at, k.at + 1);
-                let (a, b) = if gap(&self.nodes[a as usize]) < gap(&self.nodes[b as usize]) { (b, a) } else { (a, b) };
-                open[n] = a;
-                open[n + 1] = b;
-                n += 2;
+                let da = box_point_dist_sq(self.nodes[a as usize].lo, self.nodes[a as usize].hi, p);
+                let db = box_point_dist_sq(self.nodes[b as usize].lo, self.nodes[b as usize].hi, p);
+                let (far_i, far_d, near_i, near_d) = if da < db { (b, db, a, da) } else { (a, da, b, db) };
+                if far_d < best_sq {
+                    open[n] = (far_i, far_d);
+                    n += 1;
+                }
+                if near_d < best_sq {
+                    open[n] = (near_i, near_d);
+                    n += 1;
+                }
             }
         }
         found
@@ -318,5 +383,57 @@ mod tests {
         assert_eq!(hits, vec![0]);
         assert_eq!(single.nearest(Vec3::splat(5.5), 1.0, |_| 0.25), Some(0));
         assert_eq!(single.nearest(Vec3::ZERO, 1.0, |_| 0.25), None);
+        assert_eq!(single.nearest_sq(Vec3::splat(5.5), 1.0, |_| 0.25), Some(0));
+        assert_eq!(single.nearest_sq(Vec3::ZERO, 1.0, |_| 0.25), None);
+        assert_eq!(single.nearest_sq(Vec3::splat(5.5), 0.0, |_| 0.0), None);
+    }
+
+    #[test]
+    fn touching_and_nearest_sq_match_brute_force() {
+        let boxes: Vec<(Vec3, Vec3)> = (0..256u32)
+            .map(|i| {
+                let mut h = i.wrapping_mul(0x9e37_79b1) ^ 0x51a7_3f92;
+                h = (h ^ (h >> 15)).wrapping_mul(0x2c1b_3c6d);
+                let f = |s: u32| ((h.wrapping_shr(s) & 0xff) as f32) / 255.0;
+                let c = Vec3::new(f(0) * 6.0 - 3.0, f(8) * 6.0 - 3.0, f(16) * 6.0 - 3.0);
+                let r = Vec3::splat(0.05 + f(24) * 0.25);
+                (c - r, c + r)
+            })
+            .collect();
+        let tree = Tree::new(boxes.len(), |i| boxes[i as usize]);
+        for i in 0..boxes.len() as u32 {
+            assert_eq!(tree.item_bounds(i), boxes[i as usize]);
+        }
+        for q in [Vec3::ZERO, Vec3::new(1.1, -0.7, 0.4), Vec3::new(-2.2, 1.8, -1.5)] {
+            let (lo, hi) = (q - Vec3::splat(0.6), q + Vec3::splat(0.6));
+            let mut got = Vec::new();
+            tree.touching(lo, hi, |i| {
+                let (bl, bh) = boxes[i as usize];
+                assert!(!bl.cmpgt(hi).any() && !bh.cmplt(lo).any(), "unpruned non-overlapping leaf item {i}");
+                got.push(i);
+            });
+            got.sort_unstable();
+            let want: Vec<u32> = (0..boxes.len() as u32)
+                .filter(|&i| {
+                    let (bl, bh) = boxes[i as usize];
+                    !bl.cmpgt(hi).any() && !bh.cmplt(lo).any()
+                })
+                .collect();
+            assert_eq!(got, want);
+
+            for reach in [0.05f32, 0.35, 1.2, 10.0] {
+                let d_sq = |i: u32| box_point_dist_sq(boxes[i as usize].0, boxes[i as usize].1, q);
+                let g = tree.nearest_sq(q, reach * reach, d_sq);
+                let w = (0..boxes.len() as u32)
+                    .map(|i| (i, d_sq(i)))
+                    .filter(|&(_, d)| d < reach * reach)
+                    .min_by(|a, b| a.1.total_cmp(&b.1));
+                match (g, w) {
+                    (Some(ig), Some((_, dw))) => assert!((d_sq(ig) - dw).abs() < 1e-6),
+                    (None, None) => {}
+                    _ => panic!("nearest_sq mismatch at {q} reach {reach}: {g:?} vs {w:?}"),
+                }
+            }
+        }
     }
 }

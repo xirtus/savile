@@ -4,7 +4,7 @@
 
 //! Cloth that hangs, folds, rubs and never passes through itself.
 
-use crate::near::{Tree, between_edges, on_triangle, pierces};
+use crate::near::{Tree, between_edges, box_box_dist_sq, box_point_dist_sq, on_triangle, pierces};
 use crate::pattern::Sewn;
 use bevy_math::{Mat3, Quat, Vec2, Vec3};
 use std::collections::HashMap;
@@ -189,6 +189,35 @@ struct Scratch {
     all: Vec<Vec3>,
     go: Vec<Vec3>,
     part: Vec<f32>,
+    body_tris: Vec<[Vec3; 3]>,
+    body_norms: Vec<Vec3>,
+}
+
+/// Fast conservative f32 squared distance between two line segments for broadphase rejection.
+#[inline]
+fn seg_seg_dist_sq_f32(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3) -> f32 {
+    let (d1, d2, r) = (p1 - p0, q1 - q0, p0 - q0);
+    let (a, e, f) = (d1.length_squared(), d2.length_squared(), d2.dot(r));
+    if a < 1e-12 || e < 1e-12 {
+        return 0.0;
+    }
+    let (c, b) = (d1.dot(r), d1.dot(d2));
+    let den = a * e - b * b;
+    // Ill-conditioned / near-parallel edges fall back conservatively to `between_edges` (f64).
+    let s = if den > 1e-4 * a * e {
+        ((b * f - c * e) / den).clamp(0.0, 1.0)
+    } else {
+        return 0.0;
+    };
+    let t_raw = (b * s + f) / e;
+    let (s, t) = if t_raw < 0.0 {
+        ((-c / a).clamp(0.0, 1.0), 0.0)
+    } else if t_raw > 1.0 {
+        (((b - c) / a).clamp(0.0, 1.0), 1.0)
+    } else {
+        (s, t_raw)
+    };
+    (p0 + d1 * s - (q0 + d2 * t)).length_squared()
 }
 
 /// Cloth being worn: one or more garments that also keep out of each other.
@@ -539,26 +568,48 @@ impl Cloth {
             if k % 6 == 0 {
                 if has_body {
                     let (at, side) = (&self.at, &self.side);
+                    scratch.body_tris.clear();
+                    scratch.body_norms.clear();
+                    scratch.body_tris.reserve(body.tris.len());
+                    scratch.body_norms.reserve(body.tris.len());
+                    for &[a, b, c] in &body.tris {
+                        let q = [place(a, s1), place(b, s1), place(c, s1)];
+                        scratch.body_norms.push((q[1] - q[0]).cross(q[2] - q[0]));
+                        scratch.body_tris.push(q);
+                    }
+                    let (b_tris, b_norms) = (&scratch.body_tris, &scratch.body_norms);
                     scratch.found.clear();
                     split_into(n, &mut scratch.found, |r, out| {
                         for i in r {
                             let p = at[i];
-                            let far = |t: u32| {
-                                let q = body.tris[t as usize].map(|i| place(i, s1));
-                                if (q[1] - q[0]).cross(q[2] - q[0]).dot(side[i]) < 0.0 { f32::INFINITY } else { on_triangle(p, q[0], q[1], q[2]).1.length() }
-                            };
-                            let t = body_tree.nearest(p, 0.05, far);
-                            let lies = t.map_or(Vec3::ZERO, |t| {
-                                let q = body.tris[t as usize].map(|i| place(i, s1));
-                                let face = (q[1] - q[0]).cross(q[2] - q[0]).normalize_or_zero();
-                                // only what touches the skin has a side
-                                if (p - q[0]).dot(face) < 0.012 { face } else { Vec3::ZERO }
+                            let s_i = side[i];
+                            let t = body_tree.nearest_sq(p, 0.05 * 0.05, |t| {
+                                let ti = t as usize;
+                                if b_norms[ti].dot(s_i) < 0.0 {
+                                    f32::INFINITY
+                                } else {
+                                    let q = b_tris[ti];
+                                    on_triangle(p, q[0], q[1], q[2]).1.length_squared()
+                                }
                             });
-                            let faces = |t: u32| {
-                                let q = body.tris[t as usize].map(|i| place(i, s1));
-                                if (q[1] - q[0]).cross(q[2] - q[0]).normalize_or_zero().dot(lies) > -0.3 { f32::INFINITY } else { on_triangle(p, q[0], q[1], q[2]).1.length() }
-                            };
-                            let squeezed = lies != Vec3::ZERO && body_tree.nearest(p, SQUEEZES, faces).is_some();
+                            let lies = t.map_or(Vec3::ZERO, |t| {
+                                let ti = t as usize;
+                                let face = b_norms[ti].normalize_or_zero();
+                                // only what touches the skin has a side
+                                if (p - b_tris[ti][0]).dot(face) < 0.012 { face } else { Vec3::ZERO }
+                            });
+                            let squeezed = lies != Vec3::ZERO
+                                && body_tree
+                                    .nearest_sq(p, SQUEEZES * SQUEEZES, |t| {
+                                        let ti = t as usize;
+                                        if b_norms[ti].normalize_or_zero().dot(lies) > -0.3 {
+                                            f32::INFINITY
+                                        } else {
+                                            let q = b_tris[ti];
+                                            on_triangle(p, q[0], q[1], q[2]).1.length_squared()
+                                        }
+                                    })
+                                    .is_some();
                             out.push((t, lies, if squeezed { SQUEEZED_OUT } else { STEPS_OUT }));
                         }
                     });
@@ -812,7 +863,23 @@ impl Cloth {
         let see = SEE * self.span;
         let slack = 0.35 * self.span;
         let all = if self.seen.len() == n { self.at.iter().zip(&self.seen).map(|(a, b)| *a - *b).sum::<Vec3>() / n as f32 } else { Vec3::ZERO };
-        if self.seen.len() != n || self.at.iter().zip(&self.seen).any(|(a, b)| (*a - *b - all).length_squared() > slack * slack * 0.25) {
+        let need_rebuild = if self.seen.len() != n {
+            true
+        } else {
+            let (mut d1, mut d2) = (0.0f32, 0.0f32);
+            for (a, b) in self.at.iter().zip(&self.seen) {
+                let d_sq = (*a - *b - all).length_squared();
+                if d_sq > d1 {
+                    d2 = d1;
+                    d1 = d_sq;
+                } else if d_sq > d2 {
+                    d2 = d_sq;
+                }
+            }
+            // Exact triangle-inequality trigger: no disjoint pair can close by more than `sqrt(d1) + sqrt(d2)`.
+            d1.sqrt() + d2.sqrt() > slack
+        };
+        if need_rebuild {
             let at = &self.at;
             let tri = |t: u32| bounds(&self.tris[t as usize].map(|i| at[i as usize]), 0.0);
             let side = |e: u32| bounds(&self.edges[e as usize].map(|i| at[i as usize]), 0.0);
@@ -826,15 +893,19 @@ impl Cloth {
                 sides = Tree::new(self.edges.len(), side);
             }
             let reach = see + slack;
+            let reach_sq = reach * reach;
+            let reach_pad = reach + 2e-5;
+            let reach_pad_sq = reach_pad * reach_pad;
             let mut faces_near = std::mem::take(&mut self.faces_near);
             faces_near.clear();
             split_into(n, &mut faces_near, |r, out| {
                 for i in r {
-                    corners.touching(at[i] - reach, at[i] + reach, |t| {
+                    let p = at[i];
+                    corners.touching(p - reach, p + reach, |t| {
                         let ids = self.tris[t as usize];
                         if !ids.contains(&(i as u32)) {
-                            let (lo, hi) = tri(t);
-                            if (lo - at[i]).max(at[i] - hi).max(Vec3::ZERO).length_squared() < reach * reach {
+                            let (lo, hi) = corners.item_bounds(t);
+                            if box_point_dist_sq(lo, hi, p) < reach_sq {
                                 out.push([i as u32, t]);
                             }
                         }
@@ -845,14 +916,22 @@ impl Cloth {
             sides_near.clear();
             split_into(self.edges.len(), &mut sides_near, |r, out| {
                 for e in r {
-                    let (lo, hi) = side(e as u32);
+                    let (lo, hi) = sides.item_bounds(e as u32);
                     let [a, b] = self.edges[e];
+                    let (p, q) = (at[a as usize], at[b as usize]);
                     sides.touching(lo - reach, hi + reach, |f| {
                         if f as usize > e {
                             let [c, d] = self.edges[f as usize];
                             if a != c && a != d && b != c && b != d {
-                                let [p, q, r, s] = [a, b, c, d].map(|i| at[i as usize]);
-                                if between_edges(p, q, r, s).2.length_squared() < reach * reach {
+                                let (flo, fhi) = sides.item_bounds(f);
+                                if box_box_dist_sq(lo, hi, flo, fhi) >= reach_sq {
+                                    return;
+                                }
+                                let (r, s) = (at[c as usize], at[d as usize]);
+                                if seg_seg_dist_sq_f32(p, q, r, s) > reach_pad_sq {
+                                    return;
+                                }
+                                if between_edges(p, q, r, s).2.length_squared() < reach_sq {
                                     out.push([e as u32, f]);
                                 }
                             }
@@ -871,13 +950,23 @@ impl Cloth {
             let (a, b) = (ids[0] as usize, ids[3] as usize);
             Touch { ids, w, out: d / gap.max(1e-12), gap, thick: (self.thick[a] + self.thick[b]) * 0.5, rub: self.rub[a][1].min(self.rub[b][1]) }
         };
+        let see_sq = see * see;
+        // Conservative pad guarantees the f32 AABB reject never drops a DVec3 contact <= see.
+        let see_pad = see + 1e-5;
+        let see_pad_sq = see_pad * see_pad;
         near.clear();
         split_into(self.faces_near.len(), near, |r, out| {
             for [i, t] in &self.faces_near[r] {
                 let ids = self.tris[*t as usize];
-                let (p, q) = (at[*i as usize], ids.map(|i| at[i as usize]));
+                let p = at[*i as usize];
+                let q = ids.map(|i| at[i as usize]);
+                let lo = q[0].min(q[1]).min(q[2]);
+                let hi = q[0].max(q[1]).max(q[2]);
+                if box_point_dist_sq(lo, hi, p) > see_pad_sq {
+                    continue;
+                }
                 let (w, d) = on_triangle(p, q[0], q[1], q[2]);
-                if d.length_squared() < see * see {
+                if d.length_squared() < see_sq {
                     out.push(touch([*i, ids[0], ids[1], ids[2]], [1.0, -w.x.max(0.0), -w.y.max(0.0), -w.z.max(0.0)], d));
                 }
             }
@@ -886,8 +975,11 @@ impl Cloth {
             for [e, f] in &self.sides_near[r] {
                 let ([a, b], [c, d]) = (self.edges[*e as usize], self.edges[*f as usize]);
                 let [p, q, r, s] = [a, b, c, d].map(|i| at[i as usize]);
+                if box_box_dist_sq(p.min(q), p.max(q), r.min(s), r.max(s)) > see_pad_sq {
+                    continue;
+                }
                 let (x, y, v) = between_edges(p, q, r, s);
-                if v.length_squared() < see * see {
+                if v.length_squared() < see_sq {
                     out.push(touch([a, b, c, d], [(1.0 - x).abs(), x.abs(), -(1.0 - y), -y], v));
                 }
             }
@@ -1310,5 +1402,22 @@ mod tests {
                 .fold(0.0f32, f32::max);
             assert!(max_diff < 1e-5, "frame {frame}: max_diff={max_diff}");
         }
+    }
+
+    #[test]
+    fn near_parallel_seg_prefilter_is_conservative() {
+        let (p0, p1) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.1, 0.0, 0.0));
+        let (q0, q1) = (Vec3::new(0.0, 0.01359, 0.0), Vec3::new(0.1, 0.01368, 0.0));
+        let reach = 0.0136f32;
+        let reach_sq = reach * reach;
+        let reach_pad_sq = (reach + 2e-5) * (reach + 2e-5);
+        assert!(between_edges(p0, p1, q0, q1).2.length_squared() < reach_sq);
+        assert!(
+            seg_seg_dist_sq_f32(p0, p1, q0, q1) <= reach_pad_sq,
+            "prefilter dropped a valid near-parallel candidate"
+        );
+        // Well-conditioned far pair is still rejected.
+        let (r0, r1) = (Vec3::new(0.0, 0.2, 0.0), Vec3::new(0.0, 0.2, 0.1));
+        assert!(seg_seg_dist_sq_f32(p0, p1, r0, r1) > reach_pad_sq);
     }
 }
