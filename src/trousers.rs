@@ -78,18 +78,30 @@ impl Trousers {
         let own = |y: f32| round(y) * (1.0 + if y > knee.y { mix((fork - y) / (fork - knee.y), self.thigh, self.knee) } else { mix((knee.y - y) / (knee.y - calf), self.knee, self.calf) });
         let upper = fork - 0.10;
         let follows = self.flare <= Self::FOLLOWS;
-        let leg = |y: f32| {
-            if y > calf && y < upper {
-                // a seam does not go in and out with every muscle: half way to a straight line,
-                // and closer to the leg where the cut is to stay close all the way
-                let straight = own(upper) + (own(calf) - own(upper)) * (upper - y) / (upper - calf);
-                let close = own(y) + (straight - own(y)).max(0.0) * if follows { 0.15 } else { 0.5 };
-                if y > knee.y || follows { return close }
-            }
-            if y > knee.y || follows { return own(y) }
+        let from_knee = |y: f32| {
             let down = (knee.y - y) / (knee.y - hem).max(0.05);
-            if self.flare < 0.0 { return own(y).max(at_knee + self.flare * down) }
-            own(y).max(at_knee * 1.04) + self.flare * down.powf(1.4)
+            if self.flare < 0.0 { own(y).max(at_knee + self.flare * down) } else { own(y).max(at_knee) + self.flare * down.powf(1.4) }
+        };
+        let leg = |y: f32| {
+            // a seam does not go in and out with every muscle: half way to a straight line,
+            // and closer to the leg where the cut is to stay close all the way
+            let straight = own(upper) + (own(calf) - own(upper)) * (upper - y) / (upper - calf);
+            let close = |share: f32| own(y) + (straight - own(y)).max(0.0) * share;
+            if follows { return if y > calf && y < upper { close(0.15) } else { own(y) } }
+            if y > knee.y {
+                // it comes to the knee as wide as it leaves it
+                if y < upper { close(0.5 * mix((y - knee.y) / 0.14, 0.0, 1.0)) } else { own(y) }
+            } else if y > calf {
+                // no hollow between the knee and the calf
+                from_knee(y).max(at_knee + (from_knee(calf) - at_knee) * (knee.y - y) / (knee.y - calf))
+            } else {
+                from_knee(y)
+            }
+        };
+        // cut in one easy line: the mean of a hand's breadth, less towards the hem
+        let leg = |y: f32| if follows { leg(y) } else {
+            let reach = (y - hem).clamp(0.0, 0.055) / 4.0;
+            (-4..=4).map(|k| leg(y + reach * k as f32)).sum::<f32>() / 9.0
         };
         let hips = [half(seat, true), half(seat, false)];
         // What goes between the legs: a good fifth of the front, and a third of the back.
@@ -171,6 +183,29 @@ impl Trousers {
         Pattern {
             pieces: vec![piece(0, s0, inner0, in0), piece(1, s1, inner1, in1)],
             seams: [Edge::Side, Edge::Inseam].map(|e| Seam { a: (0, e), b: (1, e), ease: 0.0 }).to_vec(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A leg that jogs at the knee looks broken, on the table and on a person.
+    #[test]
+    fn the_seams_of_a_leg_run_smooth() {
+        let m = Measures::mannequin();
+        for cut in [Trousers::SLIM, Trousers::STRAIGHT, Trousers::LOOSE, Trousers::BOOTCUT] {
+            let p = cut.draw(&m, 1.0, 0.09);
+            for piece in &p.pieces {
+                let side = piece.edge(Edge::Side);
+                let low: Vec<Vec2> = side.iter().copied().filter(|q| q.y < m.crotch - 0.14).collect();
+                assert!(low.len() > 20);
+                for w in low.windows(3) {
+                    let turn = (w[1] - w[0]).angle_to(w[2] - w[1]).abs().to_degrees();
+                    assert!(turn < 4.0, "{cut:?} {}: {turn} degrees at {}", piece.name, w[1].y);
+                }
+            }
         }
     }
 }

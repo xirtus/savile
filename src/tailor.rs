@@ -6,6 +6,8 @@
 
 use crate::pattern::{Panel, Sewn, sew};
 use bevy_math::{Vec2, Vec3};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 /// A person standing with the arms out and a little down, as a sleeve is cut
 /// (`x` left, `y` up, `z` ahead), as a tailor sees them. Metres.
@@ -20,7 +22,11 @@ pub struct Measures {
     /// Middle of the body, front to back, in cells of 2 cm.
     middle: Vec<(Vec2, f32)>,
     faces: Vec<[u32; 3]>,
+    known: Arc<Known>,
 }
+
+/// What was asked for already, by what and where. Skin and joints stay as they were made.
+type Known = Mutex<HashMap<(u8, u32), [f32; 2]>>;
 
 /// How a garment is cut.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -144,6 +150,7 @@ impl Measures {
     #[must_use]
     pub fn with_faces(mut self, tris: &[[u32; 3]]) -> Self {
         self.faces = tris.to_vec();
+        self.known = Arc::default();
         self
     }
 
@@ -182,6 +189,10 @@ impl Measures {
     /// Where the arm leaves the trunk, underneath.
     #[must_use]
     pub fn armpit(&self) -> f32 {
+        self.once(1, 0.0, || [self.armpit_anew(); 2])[0]
+    }
+
+    fn armpit_anew(&self) -> f32 {
         let shoulder = self.joints[0];
         let apart = |y: f32| self.slice(y).iter().any(|l| l.len() > 8 && l.iter().all(|p| p.x > shoulder.x * 0.7));
         (0..36).map(|k| shoulder.y - 0.02 - 0.005 * k as f32).find(|y| apart(*y)).unwrap_or(shoulder.y - 0.11)
@@ -190,6 +201,24 @@ impl Measures {
     /// Round the trunk alone at height `y`, in front and behind, from side to side.
     #[must_use]
     pub fn trunk(&self, y: f32) -> [f32; 2] {
+        self.once(0, y, || self.trunk_anew(y))
+    }
+
+    /// What was measured before is not measured again: a pattern asks for the same places over and
+    /// over, and each means a cut through the whole skin.
+    fn once(&self, what: u8, y: f32, measure: impl FnOnce() -> [f32; 2]) -> [f32; 2] {
+        let key = (what, y.to_bits());
+        if let Some(v) = self.known.lock().ok().and_then(|k| k.get(&key).copied()) {
+            return v;
+        }
+        let v = measure();
+        if let Ok(mut k) = self.known.lock() {
+            k.insert(key, v);
+        }
+        v
+    }
+
+    fn trunk_anew(&self, y: f32) -> [f32; 2] {
         // the line that goes round the middle
         let wide = |l: &Vec<Vec2>| l.iter().map(|p| p.x).fold(0.0, f32::max).min(-l.iter().map(|p| p.x).fold(0.0, f32::min));
         match self.slice(y).into_iter().max_by(|a, b| wide(a).total_cmp(&wide(b))) {
@@ -201,6 +230,10 @@ impl Measures {
     /// Where the legs part, by the faces: [`Self::crotch`] lies far too low on legs that touch.
     #[must_use]
     pub fn fork(&self) -> f32 {
+        self.once(3, self.crotch, || [self.fork_anew(); 2])[0]
+    }
+
+    fn fork_anew(&self) -> f32 {
         let hip = self.joints[2].y;
         let apart = |y: f32| self.slice(y).iter().any(|l| {
             let (lo, hi) = l.iter().fold((f32::MAX, f32::MIN), |a, p| (a.0.min(p.x), a.1.max(p.x)));
@@ -260,6 +293,10 @@ impl Measures {
     /// Round the left leg alone at height `y`, by the faces where there are some.
     #[must_use]
     pub fn shin(&self, y: f32) -> f32 {
+        self.once(2, y, || [self.shin_anew(y); 2])[0]
+    }
+
+    fn shin_anew(&self, y: f32) -> f32 {
         let knee = self.joints[3].x;
         match self.slice(y).into_iter().filter(|l| l.len() > 8 && l.iter().all(|p| p.x > -0.006) && l.iter().any(|p| (p.x - knee).abs() < 0.06)).max_by_key(Vec::len) {
             Some(l) => tape(l).iter().sum(),
