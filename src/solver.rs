@@ -445,6 +445,14 @@ impl Cloth {
         }
     }
 
+    /// What holds on to the body among `points` comes `by` nearer to it, until it is `least` off. A
+    /// waistband that closes over a shirt presses it down like that; at once, it would go through it.
+    pub fn tighten(&mut self, points: std::ops::Range<u32>, by: f32, least: f32) {
+        for (_, _, _, off) in self.held.iter_mut().filter(|h| points.contains(&h.0) && h.3 > least) {
+            *off = (*off - by).max(least);
+        }
+    }
+
     /// Draws triangles `which` in, across and along their warp, to the share `k` says at a
     /// place, as a hand gathers a shirt before it is tucked in. Give what this returns to
     /// [`Self::undo`] to let it out again.
@@ -1268,6 +1276,29 @@ mod tests {
             }
             assert!(p.distance(end) < 2e-2, "{p} instead of {end}");
         }
+    }
+
+    #[test]
+    fn a_band_that_closes_slowly_presses_down_what_is_under_it() {
+        let floor: Vec<Vec3> = [[-1.0, -1.0], [-1.0, 1.0], [1.0, 1.0], [1.0, -1.0]].map(|[x, z]| Vec3::new(x, 0.0, z)).to_vec();
+        let body = Body { from: floor.clone(), to: floor, tris: vec![[0, 1, 2], [0, 2, 3]] };
+        let lying = |edge: f32, high: f32| {
+            let mut s = sheet(0.2, 0.2, edge);
+            s.at.iter_mut().for_each(|p| *p = Vec3::new(p.x, high, -p.y));
+            s
+        };
+        let mut c = Cloth::new();
+        c.wear(&lying(0.02, 0.010), &Fabric::POPLIN);
+        let from = c.wear(&lying(0.023, 0.020), &Fabric::SUITING) as u32;
+        let band = from..c.at.len() as u32;
+        c.strap(band.clone(), &body);
+        for _ in 0..20 {
+            c.tighten(band.clone(), 0.0015, 0.004);
+            c.step(&body, 1.0 / 60.0);
+        }
+        let high = c.at[from as usize..].iter().map(|p| p.y).fold(0.0, f32::max);
+        assert!(high < 0.007, "{high} m off");
+        assert_eq!(c.crossings(), 0);
     }
 
     #[test]
