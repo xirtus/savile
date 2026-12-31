@@ -137,7 +137,13 @@ impl Design {
             return p;
         }
         // the outline does not hang on how fine the cloth is
-        let [front, back] = Self { edge: 0.05, ..*self }.cut(m).halves;
+        let [front, back] = self.cut_in(m, 0.05).halves;
+        let front = if self.open > 0.0 {
+            // as `parted` cuts it: half of an open front ends beside the middle
+            front.into_iter().map(|(open, line)| (open, line.into_iter().map(|p| Vec2::new(p.x.max(self.open / 2.0), p.y)).collect())).collect()
+        } else {
+            front
+        };
         let pieces: Vec<Piece> = [("front", front), ("back", back)].into_iter().map(|(name, half)| Piece { name, edges: self.edges(&half), darts: vec![] }).collect();
         let both = |e: Edge| pieces.iter().all(|p| !p.edge(e).is_empty());
         let seams = [Edge::Shoulder, Edge::Side, Edge::Inseam].into_iter().filter(|e| both(*e));
@@ -178,6 +184,11 @@ impl Design {
     /// Cuts and sews it for a person.
     #[must_use]
     pub fn cut(&self, m: &Measures) -> Sewn {
+        self.cut_in(m, self.edge)
+    }
+
+    /// The same outline whatever the size `mesh` of the triangles in it.
+    fn cut_in(&self, m: &Measures, mesh: f32) -> Sewn {
         let own;
         let m = if self.trousers.is_some() { own = m.for_trousers(); &own } else { m };
         let [shoulder, elbow, hip, knee, _] = m.joints;
@@ -340,7 +351,7 @@ impl Design {
         let back = whole(&behind);
         let fronts = if self.open > 0.0 { parted(&front, self.open / 2.0) } else { vec![whole(&front)] };
         let deep = if matches!(self.lower, Lower::Legs { .. }) { 0.85 } else { 0.75 };
-        let mut s = sew_all(&fronts, &back, self.edge, deep, &|p| m.middle(p));
+        let mut s = sew_all(&fronts, &back, mesh, deep, &|p| m.middle(p));
         s.arm = arm;
         s.halves = [front.clone(), behind];
         if let Lower::Hem { flare, .. } = self.lower {
@@ -396,7 +407,7 @@ impl Design {
         let pattern = if self.open > 0.0 { None } else { self.pattern(m) };
         if let Some(p) = &pattern {
             let plain = s.clone();
-            if tailor(&mut s, p, self.edge) != Some(0) {
+            if tailor(&mut s, p, mesh) != Some(0) {
                 s = plain; // better the old cut than a torn one
             }
         }
@@ -530,6 +541,15 @@ mod tests {
                 }
             }
         };
+        // drawn as it is cut, whatever stands open and however fine the cloth is
+        for d in [Design { open: 0.12, ..Design::default() }, Design { top: Top::Waist { rise: 0.0 }, lower: Lower::Legs { to: 3.0, close: 0.2, ease: 0.05, flare: 0.0 }, ..Design::default() }] {
+            let (p, s) = (d.pieces(&m), d.cut(&m));
+            for (n, back) in [false, true].into_iter().enumerate() {
+                let drawn = p.pieces[n].edges.iter().flat_map(|e| &e.1).fold((f32::MAX, 0.0f32), |a, q| (a.0.min(q.x), a.1.max(q.x)));
+                let cut = s.flat.iter().zip(&s.back).filter(|x| *x.1 == back).flat_map(|x| x.0).filter(|q| q.x >= 0.0).fold((f32::MAX, 0.0f32), |a, q| (a.0.min(q.x), a.1.max(q.x)));
+                assert!((drawn.0 - cut.0).abs() < 1e-3 && (drawn.1 - cut.1).abs() < 1e-3, "{drawn:?} is cut as {cut:?}");
+            }
+        }
         use Edge::{Armhole, Cuff, Hem, Inseam, Neck, Rise, Shoulder, Side, Waist};
         let legs = Lower::Legs { to: 3.0, close: 0.2, ease: 0.05, flare: 0.0 };
         let waist = Top::Waist { rise: 0.0 };
