@@ -7,7 +7,7 @@
 //! covers the arms, how close it follows the body, and whether it ends in a
 //! hem or in two legs.
 
-use crate::block::{Block, Pattern, Shape, of_sleeve, tailor};
+use crate::block::{Block, Edge, Pattern, Piece, Seam, Shape, of_sleeve, tailor};
 use crate::trousers::Trousers;
 use crate::pattern::{Panel, Sewn, sew_all};
 use crate::tailor::{Measures, curve, whole};
@@ -127,6 +127,52 @@ impl Design {
         let [shoulder, elbow, ..] = m.joints;
         let far = 0.12 + 1.9 * long;
         Some(block.draw(m, &Shape { neck: [wide, front, back], sleeve: elbow.distance(shoulder) * far + 0.02, far, hem: Self::level(m, to) }))
+    }
+
+    /// The flat pieces of any garment: [`Self::pattern`], or for one without a [`Block`] or
+    /// [`Trousers`] its front and back, which are the same but at the top.
+    #[must_use]
+    pub fn pieces(&self, m: &Measures) -> Pattern {
+        if self.open <= 0.0 && let Some(p) = self.pattern(m) {
+            return p;
+        }
+        // the outline does not hang on how fine the cloth is
+        let [front, back] = Self { edge: 0.05, ..*self }.cut(m).halves;
+        let pieces: Vec<Piece> = [("front", front), ("back", back)].into_iter().map(|(name, half)| Piece { name, edges: self.edges(&half), darts: vec![] }).collect();
+        let both = |e: Edge| pieces.iter().all(|p| !p.edge(e).is_empty());
+        let seams = [Edge::Shoulder, Edge::Side, Edge::Inseam].into_iter().filter(|e| both(*e));
+        let seams = seams.map(|e| Seam { a: (0, e), b: (1, e), ease: pieces[0].long(e) - pieces[1].long(e) }).collect();
+        Pattern { pieces, seams }
+    }
+
+    /// What each stretch round half a loose piece is.
+    fn edges(&self, half: &[(bool, Vec<Vec2>)]) -> Vec<(Edge, Vec<Vec2>)> {
+        let mut runs: Vec<(bool, Vec<Vec2>)> = Vec::new();
+        for (open, points) in half {
+            let Some(first) = points.first() else { continue };
+            // a stretch ends where the next begins
+            if let Some(r) = runs.last_mut() {
+                r.1.push(*first);
+            }
+            if runs.last().is_none_or(|r| r.0 != *open) {
+                runs.push((*open, vec![*first]));
+            }
+            if let Some(r) = runs.last_mut() {
+                r.1.extend(&points[1..]);
+            }
+        }
+        let last = runs.iter().rposition(|r| r.0).unwrap_or(0);
+        let gap = (1..last).find(|k| runs[*k].0);
+        let top = if matches!(self.top, Top::Waist { .. }) { Edge::Waist } else { Edge::Neck };
+        let arm = if matches!(self.arms, Arms::Sleeve { .. }) && matches!(self.top, Top::Neck { .. }) { Edge::Cuff } else { Edge::Armhole };
+        runs.into_iter().enumerate().map(|(k, (open, line))| (match open {
+            true if k == 0 => top,
+            true if k == last => Edge::Hem,
+            true => arm,
+            false if k > last => Edge::Inseam,
+            false if gap.is_some_and(|g| k < g) => Edge::Shoulder,
+            false => Edge::Side,
+        }, line)).collect()
     }
 
     /// Cuts and sews it for a person.
@@ -290,11 +336,13 @@ impl Design {
             left
         };
         let front = piece(true, &mut arm, &mut cuffs);
-        let back = whole(&piece(false, &mut arm, &mut cuffs));
+        let behind = piece(false, &mut arm, &mut cuffs);
+        let back = whole(&behind);
         let fronts = if self.open > 0.0 { parted(&front, self.open / 2.0) } else { vec![whole(&front)] };
         let deep = if matches!(self.lower, Lower::Legs { .. }) { 0.85 } else { 0.75 };
         let mut s = sew_all(&fronts, &back, self.edge, deep, &|p| m.middle(p));
         s.arm = arm;
+        s.halves = [front.clone(), behind];
         if let Lower::Hem { flare, .. } = self.lower {
             let stop = hem.max(hip.y - 0.02);
             let (seat, long) = (side(stop), stop - hem);
@@ -466,5 +514,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_garment_has_flat_pieces() {
+        let m = Measures::mannequin();
+        let has = |d: &Design, all: &[Edge]| {
+            let p = d.pieces(&m);
+            assert_eq!(p.pieces.iter().take(2).map(|x| x.name).collect::<Vec<_>>(), ["front", "back"]);
+            for x in p.pieces.iter().take(2) {
+                assert_eq!(x.edges.iter().map(|e| e.0).collect::<Vec<_>>(), all, "{d:?}");
+                // each stretch goes on where the last one ended
+                for w in x.edges.windows(2) {
+                    assert!(w[0].1.last().unwrap().distance(w[1].1[0]) < 1e-5, "{d:?}: {:?}", w[1].0);
+                }
+            }
+        };
+        use Edge::{Armhole, Cuff, Hem, Inseam, Neck, Rise, Shoulder, Side, Waist};
+        let legs = Lower::Legs { to: 3.0, close: 0.2, ease: 0.05, flare: 0.0 };
+        let waist = Top::Waist { rise: 0.0 };
+        has(&Design::default(), &[Neck, Shoulder, Cuff, Side, Hem]);
+        has(&Design { open: 0.03, ..Design::default() }, &[Neck, Shoulder, Cuff, Side, Hem]);
+        has(&Design { arms: Arms::Strap(0.04), lower: legs, ..Design::default() }, &[Neck, Shoulder, Armhole, Side, Hem, Inseam]);
+        has(&Design { top: Top::Tube { high: 0.05 }, ..Design::default() }, &[Neck, Side, Hem]);
+        has(&Design { top: waist, lower: Lower::Hem { to: 1.5, flare: 0.9 }, ..Design::default() }, &[Waist, Side, Hem]);
+        has(&Design { top: waist, lower: legs, ..Design::default() }, &[Waist, Side, Hem, Inseam]);
+        has(&Design { block: Some(Block::TEE), ..Design::default() }, &[Neck, Shoulder, Armhole, Side, Hem]);
+        has(&Design { top: waist, lower: legs, trousers: Some(Trousers::SLIM), ..Design::default() }, &[Rise, Waist, Side, Hem, Inseam]);
     }
 }

@@ -152,6 +152,9 @@ pub struct Sewn {
     /// A sleeve: tip of the shoulder, the armpit, and the way of the arm, all on
     /// the left. Cloth beyond the line between the first two has its warp along the arm.
     pub arm: Option<[Vec2; 3]>,
+    /// The left halves of front and back as drawn, for [`crate::Design::pieces`]: from the middle of
+    /// the top round to the middle of the bottom, each stretch an open edge or sewn.
+    pub(crate) halves: [Vec<(bool, Vec<Vec2>)>; 2],
 }
 
 impl Sewn {

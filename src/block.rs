@@ -53,6 +53,8 @@ pub enum Edge {
     Armhole,
     Side,
     Hem,
+    /// Where a sleeve ends that is cut in one with the body.
+    Cuff,
     Waist,
     /// The seam between the two legs, from between them up to the waist.
     Rise,
