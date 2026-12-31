@@ -25,8 +25,9 @@ pub struct Measures {
     known: Arc<Known>,
 }
 
-/// What was asked for already, by what and where. Skin and joints stay as they were made.
-type Known = Mutex<HashMap<(u8, u32), [f32; 2]>>;
+/// What was asked for already, by what, where, and the joints, which anybody may move. Skin and faces
+/// stay as they were made.
+type Known = Mutex<HashMap<(u8, u32, [[u32; 3]; 5]), [f32; 2]>>;
 
 /// How a garment is cut.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -207,7 +208,7 @@ impl Measures {
     /// What was measured before is not measured again: a pattern asks for the same places over and
     /// over, and each means a cut through the whole skin.
     fn once(&self, what: u8, y: f32, measure: impl FnOnce() -> [f32; 2]) -> [f32; 2] {
-        let key = (what, y.to_bits());
+        let key = (what, y.to_bits(), self.joints.map(|j| j.to_array().map(f32::to_bits)));
         if let Some(v) = self.known.lock().ok().and_then(|k| k.get(&key).copied()) {
             return v;
         }
@@ -458,6 +459,16 @@ pub fn dress(m: &Measures, s: &Style) -> Sewn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moved_joints_are_measured_anew() {
+        let m = Measures::mannequin();
+        let was = m.armpit();
+        let mut taller = m.clone();
+        taller.joints[0].y += 0.05;
+        assert!((taller.armpit() - was - 0.05).abs() < 1e-5);
+        assert_eq!(m.armpit(), was);
+    }
 
     #[test]
     fn a_half_becomes_a_whole() {
